@@ -85,6 +85,7 @@ namespace mola::state_estimation_smoother
 // Defined in src/, kept out of the public API (used only via pointer here):
 struct Snapshot;
 class FastPredictor;
+class GyroHistory;
 
 /** Sliding window Factor-graph data fusion for odometry, IMU, GNSS, and SE(3)
  * pose/twist estimations.
@@ -249,7 +250,6 @@ class StateEstimationSmoother : public mola::NavStateFilter,
      *  ever measured). Re-initializes the smoother's factor graph, so it
      *  should be called before any run-relevant sensor fusion, not mid-run.
      */
-#if defined(MOLA_KERNEL_NAVSTATE_FILTER_HAS_GEO_REFERENCE)
     void set_geo_reference(const mola::Georeferencing& georef) override;
 
     /** Implements NavStateFilter::get_geo_reference(): the fixed geo-reference,
@@ -258,7 +258,6 @@ class StateEstimationSmoother : public mola::NavStateFilter,
      *  std::nullopt otherwise.
      */
     [[nodiscard]] std::optional<mola::Georeferencing> get_geo_reference() const override;
-#endif
 
     /** Writes the current geo-reference (see get_geo_reference()) to a YAML
      *  file, in the mp2p_icp georeferencing format. Returns false if there is
@@ -357,11 +356,8 @@ class StateEstimationSmoother : public mola::NavStateFilter,
         const std::string& frame_id) const;
 
     /// Implements NavStateFilter::has_converged_localization
-    [[nodiscard]] bool has_converged_localization(mrpt::poses::CPose3DPDFGaussian& pose) const
-#if MOLA_VERSION_CHECK(2, 5, 0)
-        override
-#endif
-        ;
+    [[nodiscard]] bool has_converged_localization(
+        mrpt::poses::CPose3DPDFGaussian& pose) const override;
 
     /// Returns the current georeferencing, if available
     [[nodiscard]] std::optional<mola::Georeferencing> current_georeferencing() const;
@@ -839,6 +835,16 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     /// Lock-free read model for async_backend mode. Populated at the end of each
     /// solve; queried by estimated_navstate()/spinOnce() without stateMutex_.
     std::unique_ptr<FastPredictor> fastPredictor_;
+
+    /// Recent gyroscope readings for the predictions (Parameters::imu_propagation),
+    /// shared with fastPredictor_.
+    std::shared_ptr<GyroHistory> gyroHistory_;
+
+    /// Feeds gyroHistory_ (Parameters::imu_propagation). Takes no stateMutex_.
+    void add_to_gyro_history(const mrpt::obs::CObservationIMU& imu);
+
+    /// The gyroscope bias of the first preintegrated IMU, to gyroHistory_.
+    void update_gyro_history_bias_locked();
 
     /// Builds an immutable Snapshot of the current solution (newest keyframe
     /// anchor + frame transforms + georef). Assumes stateMutex_ is held.

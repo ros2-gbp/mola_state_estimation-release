@@ -2,6 +2,9 @@
 Changelog for package mola_gtsam_factors
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+3.5.0 (2026-12-01)
+------------------
+
 3.4.0 (2026-11-20)
 ------------------
 * Reusable GNSS receiver bias factors and a Gauss-Markov helper.

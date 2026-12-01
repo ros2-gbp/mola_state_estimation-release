@@ -1,0 +1,190 @@
+ros-jazzy-mola-state-estimation (3.5.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Tue, 01 Dec 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.4.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Fri, 20 Nov 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.3.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sun, 15 Nov 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.2.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sun, 01 Nov 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.1.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Mon, 19 Oct 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.0.4-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Fri, 09 Oct 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.0.3-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Tue, 06 Oct 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.0.2-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Thu, 01 Oct 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.0.1-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Mon, 28 Sep 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (3.0.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Mon, 28 Sep 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.4.2-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Thu, 04 Jun 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.4.1-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Tue, 02 Jun 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.4.0-1noble) noble; urgency=high
+
+  * Merge pull request #30 <https://github.com/MOLAorg/mola_state_estimation/issues/30> from MOLAorg/bump-cmake-version
+    bump min req cmake version to 3.22
+  * bump min req cmake version to 3.22
+  * Contributors: Jose Luis Blanco-Claraco
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Mon, 11 May 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.3.1-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Mon, 04 May 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.3.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Wed, 29 Apr 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.2.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Tue, 03 Mar 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.1.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sat, 14 Feb 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.0.1-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Thu, 15 Jan 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (2.0.0-1noble) noble; urgency=high
+
+  * Merge pull request #5 <https://github.com/MOLAorg/mola_state_estimation/issues/5> from MOLAorg/feature/fuse-gnss-imu-odom
+    Refactor: new packages mola_georeferencing, mola_gtsam_factors, functional smoother state estimator
+  * Refactor to expose all gtsam factors into a new library 'mola_gtsam_factors'
+  * Contributors: Jose Luis Blanco-Claraco
+  * Merge pull request #5 <https://github.com/MOLAorg/mola_state_estimation/issues/5> from MOLAorg/feature/fuse-gnss-imu-odom
+    Refactor: new packages mola_georeferencing, mola_gtsam_factors, functional smoother state estimator
+  * Refactor to expose all gtsam factors into a new library 'mola_gtsam_factors'
+  * Contributors: Jose Luis Blanco-Claraco
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Wed, 14 Jan 2026 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.11.1-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Mon, 20 Oct 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.11.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sun, 05 Oct 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.10.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sun, 07 Sep 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.9.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Fri, 06 Jun 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.8.1-1noble) noble; urgency=high
+
+  * package.xml: update license tag to BSD-3-Clause
+  * Contributors: Jose Luis Blanco-Claraco
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sun, 25 May 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.8.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sat, 15 Mar 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.7.0-1noble) noble; urgency=high
+
+
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Sat, 22 Feb 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.6.1-1noble) noble; urgency=high
+
+  * Fix package.xml URLs
+  * Contributors: Jose Luis Blanco-Claraco
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Fri, 10 Jan 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.6.0-1noble) noble; urgency=high
+
+  * docs: link to main sphinx page
+  * add metapackage for easy installation of all packages
+  * Contributors: Jose Luis Blanco-Claraco
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Fri, 03 Jan 2025 00:00:00 -0000
+
+ros-jazzy-mola-state-estimation (1.5.0-1noble) noble; urgency=high
+
+  * Move state estimation packages out of this repo to its own: https://github.com/MOLAorg/mola_state_estimation
+  * Contributors: Jose Luis Blanco-Claraco
+
+ -- "Jose-Luis Blanco-Claraco" <jlblanco@ual.es>  Thu, 26 Dec 2024 00:00:00 -0000
+
+

@@ -255,6 +255,17 @@ Other behavior:
   `Snapshot::predictTwist`). In async mode a query right after `fuse_pose()`
   may still hit the snapshot of the previous keyframe and get the filtered
   twist.
+- Gyroscope propagation of predictions (`imu_propagation`, default on, shared
+  env var `MOLA_NAVSTATE_IMU_PROPAGATION` with the simple estimator): the rotation
+  of every extrapolation since its anchor (keyframe or a source's raw pose) is
+  the integral of the gyroscope readings since then (`src/GyroHistory.h`, fed in
+  `fuse_imu()` before the async queue, bias from the first preintegrated IMU);
+  translation, covariance and the returned twist are unchanged (the LO's
+  map-update thresholds and de-skew read that twist: the raw interval rate is
+  too noisy for them). Readings that do not cover the interval (gap over
+  50 ms) fall back to the constant twist. Without it, a hand-held sensor
+  swinging between scans seeds ICP several degrees off, and a registration can
+  take a wrong basin.
 - Prediction covariance in an odometry source's frame
   (`predict_covariance_from_residuals`, default on): twist covariance from the
   running mean (`predict_residual_time_const`) of that source's squared
@@ -487,6 +498,14 @@ colcon test-result --verbose
 Test binaries need `/opt/ros/<distro>/setup.bash` sourced as well as the
 workspace overlay.
 
+- **ABI and versions**: shared libraries get the SOVERSION `MAJOR.MINOR` of `package.xml`, so a
+  patch release must keep the ABI. Changing the layout of a public type (data members added,
+  removed or reordered, virtual functions) or an exported signature needs a minor bump
+  (`catkin_prepare_release --bump minor`): otherwise packages built against the previous patch
+  release load the new library and silently corrupt memory (e.g. a struct grown by the library
+  overruns the caller's stack copy).
+- **Compatibility gates:** when code is gated by a header check, feature macro or version test (`__has_include`, `*_HAS_*`, `MRPT_VERSION >= ...`) only so it builds against dependency versions already released in the active ROS 2 distros, add it to "Compatibility gates" below (gate, dependency, first version with it, date). About once a month, check whether every active (non-EOL) ROS 2 distro ships that version (`ros/rosdistro` `<distro>/distribution.yaml`, then the binary sync); once all do, delete the fallback code and the entry.
+
 ## ROS 2 integration
 
 Runs inside `mola_launcher`, with sensors bridged from ROS 2.
@@ -519,3 +538,20 @@ Optional extra outputs (default off, distinct `method` suffixes):
 
 `.clang-format` at the repo root (clang-format-14), enforced by
 `.github/workflows/check-clang-format.yml`. Braced statements, no one-liners.
+
+## Compatibility gates
+
+Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (active until its EOL is
+announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
+MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
+
+| Gate | Used in | Provided by | First version | Added | In all active distros |
+|---|---|---|---|---|---|
+| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_FUSE_POSE_DEFERRED` | `StateEstimationSimple.{h,cpp}`, `StateEstimationSmoother.{h,cpp}`, `test-deferred-pose-covariance.cpp`, `test-state-estimation-simple.cpp` | mola_kernel | 3.5.0 | 2026-11-04 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_RESET_MOTION` | `StateEstimationSmoother.h` | mola_kernel | 3.5.0 | 2026-11-10 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `__has_include(<mola_kernel/interfaces/ImuBiasSource.h>)` and `__has_include(<mola_imu_preintegration/ImuBiasTracker.h>)` (`MOLA_SMOOTHER_HAS_IMU_BIAS_SOURCE`) | `StateEstimationSmoother.{h,cpp}`, `test-imu-bias-provider.cpp` | mola_kernel, mola_imu_preintegration | 3.5.0, 3.1.0 | 2026-11-04 | no: jazzy (3.4.0, 3.0.1), lyrical (3.3.0, 3.0.0) |
+| `__has_include(<mola_imu_preintegration/ImuAverager.h>)` (`MOLA_SMOOTHER_HAS_IMU_AVERAGER`) | `StateEstimationSmoother.cpp` | mola_imu_preintegration | 3.0.1 | 2026-09-26 | no: lyrical (3.0.0) |
+| `MRPT_VERSION >= 0x030602` | `mola_gtsam_factors/include/mola_gtsam_factors/mrpt_gtsam_compat.h` | MRPT | 3.6.2 | 2026-11-06 | no: lyrical (3.3.1) |
+
+GTSAM checks (`IncrementalFixedLagSmoother.h`, `NoiseModelFactorN.h`, `GTSAM_USES_BOOST`) are not
+listed: they support two GTSAM versions on purpose.

@@ -82,7 +82,7 @@ Sliding-window factor-graph smoother on GTSAM's iSAM2
 | ROS 2 launches | `ros2-launchs/ros2-state-estimator.launch.py`, `ros2-fuse-two-odometries.launch.py`, `ros2-demo-simulated-sensors.launch.py` (+ `rviz2/state_estimation_demo.rviz`) |
 | MOLA-CLI launches | `mola-cli-launchs/state_estimator_ros2.yaml`, `demo_lidar_odom_plus_wheel_odom_fusion.yaml` |
 | CLI app | `apps/mola-navstate-cli.cpp` |
-| Unit tests (52) | `tests/test-*.cpp` |
+| Unit tests (56) | `tests/test-*.cpp` |
 | Integration tests | `test/integration/test_*.py` (real time; run serially) |
 
 Structure:
@@ -203,6 +203,13 @@ Sensor inputs:
   at rest. Updates are advertised from `spinOnce()` only (never from callers' threads). Gyro
   bias subtracted from fused angular velocities. Kept across `reset()`.
   `publish_imu_biases`: diagnostics `imu_bias_<label>_gyro_*` and hint counts.
+- `imu_bias_from_preintegration` (default on, `MOLA_NAVSTATE_SHARE_PREINT_BIASES`): the
+  preintegrated IMU's biases (newest solved `Z(k)`, sensor frame, accelerometer in reading
+  units, marginal once per second of data) are served as its `ImuBiasSource` estimate (it
+  replaces the tracker's for that IMU), as measured only after
+  `imu_bias_from_preintegration_min_time` (5 s); cleared by resets
+  (`share_preintegration_bias_locked()`, `test-imu-preintegration-bias-source`). LiDAR
+  odometry removes only the gyroscope bias of such an estimate.
 
 Relative formulation (wheel odometry and every non-`{map}` `fuse_pose()` source):
 - One absolute factor on the source's first reading resolves
@@ -217,6 +224,12 @@ Relative formulation (wheel odometry and every non-`{map}` `fuse_pose()` source)
   preintegrated (not `gyro_only`), 2 cm otherwise); the supplied covariance is
   only used by the anchor factor. `relative_pose_increment_sigma_per_sqrt_meter`/`_per_sqrt_rad` add
   a variance growing linearly with the increment size (random walk).
+  `relative_pose_increment_sigma_tilt` (default 0 = off): if > 0, that sigma about
+  the two horizontal axes and `_ang` about the vertical only
+  (`src/tilt_yaw_covariance.h`). The vertical comes from the last solved
+  `T_enu_to_map` and previous-keyframe pose (dead-reckoned along the chain,
+  `RelativePoseChain::last_pose_in_map`, while that keyframe is not solved yet),
+  evaluated once at factor creation; before the first solve, `_ang` on the three axes.
 
 Other behavior:
 - `pose_robust_huber_threshold` (0 = off): Huber kernel on every per-reading
@@ -265,14 +278,24 @@ Other behavior:
   too noisy for them). Readings that do not cover the interval (gap over
   50 ms) fall back to the constant twist. Without it, a hand-held sensor
   swinging between scans seeds ICP several degrees off, and a registration can
-  take a wrong basin.
+  take a wrong basin. Where the readings cover the interval, predictions extend
+  to `imu_propagation_max_time` (3 s, env `MOLA_NAVSTATE_IMU_PROPAGATION_MAX_TIME`,
+  shared with the simple estimator, whose default is 2 s: a 2 s scan outage leaves
+  2.1 s between scans) instead of `max_time_to_use_velocity_model`
+  (0.75 s), so a front end bridges a LiDAR gap of that length (`prediction_max_time()`,
+  both prediction paths, fed the same gyroscope rotation the prediction then uses, read
+  once; the prediction-residual statistics keep 0.75 s). The
+  history keeps the largest of both and `sliding_window_length`, plus 1 s.
 - Prediction covariance in an odometry source's frame
   (`predict_covariance_from_residuals`, default on): twist covariance from the
   running mean (`predict_residual_time_const`) of that source's squared
   one-step prediction errors (`State::prediction_residuals`, copied into the
   `Snapshot`), no random-walk term on top; the graph's twist marginal until 10
   errors are in, whose per-axis median seeds the mean (a start-up transient
-  must not set it: `test-prediction-residual-seed`).
+  must not set it: `test-prediction-residual-seed`). While the window holds a
+  gap in every input longer than `max_time_to_use_velocity_model`
+  (`State::last_input_gap_end`), each twist variance is at least the marginal's: the
+  velocity over the gap was never observed (`test-prediction-after-input-gap`).
 - Linear kinematics (`sigma_random_walk_acceleration_linear` 5 m/s²,
   `sigma_integrator_position` 1 m, YAML and C++): a prior on accelerations,
   centripetal included. An accurate odometry-frame pose source must come out
@@ -294,8 +317,18 @@ Other behavior:
   `estimated_navstate()` served lock-free by `FastPredictor` from the latest
   `Snapshot`. The synchronous path is deterministic.
 - `estimated_trajectory()` (`keep_finalized_trajectory`): keyframes' final values,
+  plus the window's current ones after solving what is pending (a keyframe not yet
+  solved holds its neighbor's value: the last pose of an offline run),
   only those holding a pose or odometry observation (`State::pose_keyframes`);
   IMU-, twist- or GNSS-only keyframes are left out, their attitude is poorly observed.
+  A full reset (or a `reset_motion()` falling back to one) closes a segment
+  (`finalizedSegments_`) with the odometry-frame transforms valid then. At the first
+  solve that estimates one of those frames in the new {map},
+  `merge_closed_segments_locked()` carries the segment into it through that frame,
+  so every output frame sees one trajectory with no step at the reset; until then
+  it is served through the reset-time transforms. A frame change
+  `transform_frame()` could not apply (it still returns false) is applied by the
+  next reset to every segment, and a `reset_motion()` right after it becomes full.
 - `estimated_navstate()` returns empty, instead of throwing, while the graph
   cannot be solved yet. Any exception in the solve (`solve_locked()`: update,
   estimate or marginals) is logged and resets the smoother; it never reaches callers.
@@ -409,6 +442,10 @@ Set `async_backend: false` for offline, reproducible runs
 
 - `MOLA_NAVSTATE_DUMP=<file>` (both estimators): one CSV row per
   `estimated_navstate()` result (pose, twist, covariance, information, `dt`).
+- `MOLA_NAVSTATE_PRED_SPLIT_DUMP=<file>` (smoother, `%p` = process id): per
+  frame-local prediction, its covariance split into the transported anchor
+  (registration) part and the extrapolated-increment part. Both backends
+  (`src/prediction_split_dump.{h,cpp}`); `res_count` is -1 in the asynchronous one.
 - `NAVSTATE_PRINT_FG`, `NAVSTATE_PRINT_FG_ERRORS` (+
   `NAVSTATE_PRINT_FG_ERRORS_THRESHOLD`): print the smoother graph / its
   largest factor errors.
@@ -541,17 +578,15 @@ Optional extra outputs (default off, distinct `method` suffixes):
 
 ## Compatibility gates
 
-Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (active until its EOL is
-announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
+Last checked 2026-12-11, against the binary sync of humble, jazzy and lyrical (kilted is EOL), and
+rosdistro for rolling (no synced binaries for its platform yet).
 MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
 
 | Gate | Used in | Provided by | First version | Added | In all active distros |
 |---|---|---|---|---|---|
-| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_FUSE_POSE_DEFERRED` | `StateEstimationSimple.{h,cpp}`, `StateEstimationSmoother.{h,cpp}`, `test-deferred-pose-covariance.cpp`, `test-state-estimation-simple.cpp` | mola_kernel | 3.5.0 | 2026-11-04 | no: jazzy (3.4.0), lyrical (3.3.0) |
-| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_RESET_MOTION` | `StateEstimationSmoother.h` | mola_kernel | 3.5.0 | 2026-11-10 | no: jazzy (3.4.0), lyrical (3.3.0) |
-| `__has_include(<mola_kernel/interfaces/ImuBiasSource.h>)` and `__has_include(<mola_imu_preintegration/ImuBiasTracker.h>)` (`MOLA_SMOOTHER_HAS_IMU_BIAS_SOURCE`) | `StateEstimationSmoother.{h,cpp}`, `test-imu-bias-provider.cpp` | mola_kernel, mola_imu_preintegration | 3.5.0, 3.1.0 | 2026-11-04 | no: jazzy (3.4.0, 3.0.1), lyrical (3.3.0, 3.0.0) |
-| `__has_include(<mola_imu_preintegration/ImuAverager.h>)` (`MOLA_SMOOTHER_HAS_IMU_AVERAGER`) | `StateEstimationSmoother.cpp` | mola_imu_preintegration | 3.0.1 | 2026-09-26 | no: lyrical (3.0.0) |
-| `MRPT_VERSION >= 0x030602` | `mola_gtsam_factors/include/mola_gtsam_factors/mrpt_gtsam_compat.h` | MRPT | 3.6.2 | 2026-11-06 | no: lyrical (3.3.1) |
+| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_FUSE_POSE_DEFERRED` | `StateEstimationSimple.{h,cpp}`, `StateEstimationSmoother.{h,cpp}`, `test-deferred-pose-covariance.cpp`, `test-state-estimation-simple.cpp` | mola_kernel | 3.5.0 | 2026-11-04 | no: jazzy (3.4.0) |
+| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_RESET_MOTION` | `StateEstimationSmoother.h` | mola_kernel | 3.5.0 | 2026-11-10 | no: jazzy (3.4.0) |
+| `__has_include(<mola_kernel/interfaces/ImuBiasSource.h>)` and `__has_include(<mola_imu_preintegration/ImuBiasTracker.h>)` (`MOLA_SMOOTHER_HAS_IMU_BIAS_SOURCE`) | `StateEstimationSmoother.{h,cpp}`, `test-imu-bias-provider.cpp` | mola_kernel, mola_imu_preintegration | 3.5.0, 3.1.0 | 2026-11-04 | no: jazzy (3.4.0, 3.0.1) |
 
 GTSAM checks (`IncrementalFixedLagSmoother.h`, `NoiseModelFactorN.h`, `GTSAM_USES_BOOST`) are not
 listed: they support two GTSAM versions on purpose.

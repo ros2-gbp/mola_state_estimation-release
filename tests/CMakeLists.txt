@@ -105,6 +105,13 @@ mola_add_test(
 )
 
 mola_add_test(
+  TARGET  test-relative-pose-increment-tilt-yaw
+  SOURCES test-relative-pose-increment-tilt-yaw.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
   TARGET  test-relative-source-map-to-odom
   SOURCES test-relative-source-map-to-odom.cpp
   LINK_LIBRARIES
@@ -198,6 +205,13 @@ mola_add_test(
 mola_add_test(
   TARGET  test-prediction-residual-seed
   SOURCES test-prediction-residual-seed.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
+  TARGET  test-prediction-split-dump
+  SOURCES test-prediction-split-dump.cpp
   LINK_LIBRARIES
     mola::mola_state_estimation_smoother
 )
@@ -377,6 +391,27 @@ mola_add_test(
 mola_add_test(
   TARGET  test-imu-propagation-prediction
   SOURCES test-imu-propagation-prediction.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
+  TARGET  test-imu-propagation-gap
+  SOURCES test-imu-propagation-gap.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
+  TARGET  test-imu-preintegration-bias-source
+  SOURCES test-imu-preintegration-bias-source.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
+  TARGET  test-prediction-after-input-gap
+  SOURCES test-prediction-after-input-gap.cpp
   LINK_LIBRARIES
     mola::mola_state_estimation_smoother
 )

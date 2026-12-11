@@ -70,24 +70,19 @@
 #include <mola_gtsam_factors/imu_helpers.h>
 #include <mola_gtsam_factors/imu_preintegration.h>
 #include <mola_gtsam_factors/mrpt_gtsam_compat.h>
+#include <mola_imu_preintegration/ImuAverager.h>
 
 #include <deque>
 #include <regex>
 #include <set>
-
-#if __has_include(<mola_imu_preintegration/ImuAverager.h>)
-#include <mola_imu_preintegration/ImuAverager.h>
-/** Feature macro: mola_imu_preintegration provides mola::imu::ImuAverager, used
- *  to average IMU readings when decimating them (imu_min_sample_period). Older
- *  releases fall back to keeping one raw reading per period. */
-#define MOLA_SMOOTHER_HAS_IMU_AVERAGER 1
-#endif
 
 #include "FastPredictor.h"
 #include "GyroHistory.h"
 #include "NewestLastFixedLagSmoother.h"
 #include "Snapshot.h"
 #include "extrapolation.h"
+#include "prediction_split_dump.h"
+#include "tilt_yaw_covariance.h"
 
 // std:
 #include <algorithm>
@@ -117,26 +112,12 @@ struct mola::state_estimation_smoother::StateEstimationSmoother::ImuDecimator
         const mrpt::obs::CObservationIMU& imu, double period)
     {
         auto& s = bySensor[imu.sensorLabel];
-#if defined(MOLA_SMOOTHER_HAS_IMU_AVERAGER)
         return s.averager.add(imu, period);
-#else
-        if (period > 0 && s.lastStamp.has_value() &&
-            mrpt::system::timeDifference(*s.lastStamp, imu.timestamp) < period)
-        {
-            return std::nullopt;
-        }
-        s.lastStamp = imu.timestamp;
-        return imu;
-#endif
     }
 
     struct PerSensor
     {
-#if defined(MOLA_SMOOTHER_HAS_IMU_AVERAGER)
         mola::imu::ImuAverager averager;
-#else
-        std::optional<mrpt::Clock::time_point> lastStamp;
-#endif
     };
     std::map<std::string, PerSensor> bySensor;
 };
@@ -221,6 +202,9 @@ constexpr double ACC_NORM_MIN_FOR_SI_UNITS = 3.0;
 // Span of the first readings whose mean norm decides the units of an IMU's
 // accelerometer, when imu_preintegration.accel_scale is automatic.
 constexpr double ACC_UNITS_DETECTION_PERIOD = 0.5;  // [s]
+
+// Gyroscope readings kept beyond the longest interval they may serve [s].
+constexpr double GYRO_HISTORY_MARGIN = 1.0;
 
 void enforce_planar_pose(mrpt::poses::CPose3D& p)
 {
@@ -726,9 +710,8 @@ StateEstimationSmoother::StateEstimationSmoother()
     profiler_.setName("StateEstimationSmoother");
     ExecutableBase::setModuleInstanceName("StateEstimationSmoother");
     fastPredictor_ = std::make_unique<FastPredictor>();
-    // Readings kept: longer than any extrapolation (max_time_to_use_velocity_model).
-    constexpr double GYRO_HISTORY_SECONDS = 5.0;
-    gyroHistory_                          = std::make_shared<GyroHistory>(GYRO_HISTORY_SECONDS);
+    // Resized from the parameters in initialize():
+    gyroHistory_ = std::make_shared<GyroHistory>(GYRO_HISTORY_MARGIN);
     fastPredictor_->set_gyro_history(gyroHistory_);
 }
 
@@ -833,16 +816,6 @@ void StateEstimationSmoother::initialize(const mrpt::containers::yaml& cfg)
         }
     }
 
-#if !defined(MOLA_SMOOTHER_HAS_IMU_AVERAGER)
-    if (params_.imu_min_sample_period > 0)
-    {
-        MRPT_LOG_WARN(
-            "Built against a mola_imu_preintegration without ImuAverager: "
-            "imu_min_sample_period keeps one raw IMU reading per period instead of "
-            "averaging them, so platform vibration may alias into the IMU factors.");
-    }
-#endif
-
     if (auto vizMods = ExecutableBase::findService<mola::VizInterface>(); !vizMods.empty())
     {
         visualizer_ = std::dynamic_pointer_cast<mola::VizInterface>(*vizMods.begin());
@@ -878,6 +851,13 @@ void StateEstimationSmoother::initialize(const mrpt::containers::yaml& cfg)
     }
 
     gyroHistory_->clear();
+    // Readings kept: longer than any extrapolation they may serve, forward or
+    // back to a keyframe still in the window.
+    gyroHistory_->set_keep_seconds(
+        std::max(
+            {params_.max_time_to_use_velocity_model, params_.imu_propagation_max_time,
+             params_.sliding_window_length}) +
+        GYRO_HISTORY_MARGIN);
     if (params_.imu_preintegration.enabled || params_.imu_propagation)
     {
         gyroHistory_->set_label_regex(params_.imu_preintegration.sensor_label_re);
@@ -1292,8 +1272,79 @@ void StateEstimationSmoother::reset_motion()
     reset_locked(true);
 }
 
+bool StateEstimationSmoother::transform_frame(const mrpt::poses::CPose3D& b)
+{
+    // The factor graph is not re-expressed: the caller resets it, and that reset
+    // must not keep the frames (see reset_locked()). The keyframes finalized so
+    // far are plain poses, though, and must end up in the frame the front end
+    // continues in, so the change waits for that reset.
+    auto lck            = mrpt::lockHelper(stateMutex_);
+    pendingFrameChange_ = pendingFrameChange_ ? b + *pendingFrameChange_ : b;
+    return false;
+}
+
+void StateEstimationSmoother::merge_closed_segments_locked()
+{
+    // A full reset redefines {map}, but an odometry frame goes on across it,
+    // with the frame changes the front end applied since: where that frame sits
+    // in the {map} of a segment and in the current one relates the two. Its
+    // first estimate in the current {map} is the one valid at the reset, so the
+    // segment joins the current trajectory with no step there, and every frame
+    // then serves both through the same transforms.
+    for (auto itSeg = finalizedSegments_.begin(); itSeg != finalizedSegments_.end();)
+    {
+        std::optional<mrpt::poses::CPose3D> segToCurrentMap;
+        for (const auto& [name, T_seg] : itSeg->T_frame_wrt_map)
+        {
+            const auto itId = state_.known_odom_frames.find_key(name);
+            if (itId == state_.known_odom_frames.getDirectMap().end())
+            {
+                continue;
+            }
+            // A name is not a source: after the reset it may belong to the wheel
+            // odometry where it was a pose source's, or the reverse, and each
+            // source has its own origin.
+            const bool wasWheels = itSeg->wheelsFrame && *itSeg->wheelsFrame == name;
+            const bool isWheels =
+                state_.wheels_odometry_frame && *state_.wheels_odometry_frame == name;
+            if (wasWheels != isWheels)
+            {
+                continue;
+            }
+            if (const auto itNow = state_.last_estimated_frames.find(itId->second);
+                itNow != state_.last_estimated_frames.end())
+            {
+                segToCurrentMap = itNow->second.mean + itSeg->frameChange + (-T_seg);
+                break;
+            }
+        }
+        if (!segToCurrentMap)
+        {
+            // No odometry frame relates them yet: served as closed, see
+            // estimated_trajectory().
+            ++itSeg;
+            continue;
+        }
+        for (const auto& [t, p] : itSeg->poses)
+        {
+            finalizedTrajectory_.insert(t, (*segToCurrentMap + mrpt::poses::CPose3D(p)).asTPose());
+        }
+        itSeg = finalizedSegments_.erase(itSeg);
+    }
+}
+
 void StateEstimationSmoother::reset_locked(bool keepFrames)
 {
+    // A frame change that could not be applied leaves the kept frames out of
+    // step with the poses fused next: only a full reset is consistent.
+    if (keepFrames && pendingFrameChange_)
+    {
+        MRPT_LOG_WARN(
+            "reset_motion() right after a frame change this estimator could not apply: "
+            "resetting from scratch instead");
+        keepFrames = false;
+    }
+
     // The keyframes still in the window would be lost with the state: record
     // their latest values as final, as when they leave the window, so the
     // smoothed trajectory has no gap across a reset.
@@ -1311,11 +1362,31 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
         }
     }
 
+    // Where each odometry frame sits in {map} now (or as of a previous reset
+    // that kept the frames, if the state has not seen it since), in case this
+    // reset does not keep {map}: see the end of this block.
+    std::map<std::string, mrpt::poses::CPose3D> segmentAnchors;
+    if (params_.keep_finalized_trajectory)
+    {
+        segmentAnchors = keptOdomFrames_;
+        for (const auto& [name, idx] : state_.known_odom_frames.getDirectMap())
+        {
+            const auto it = state_.last_estimated_frames.find(idx);
+            if (it != state_.last_estimated_frames.end())
+            {
+                segmentAnchors[name] = it->second.mean;
+            }
+        }
+    }
+    const auto segmentWheelsFrame =
+        state_.wheels_odometry_frame ? state_.wheels_odometry_frame : keptWheelsFrame_;
+
     std::optional<KeptGeoReference> keptGeoReference;
     if (!keepFrames)
     {
         mapDefinedBeforeReset_ = false;
         keptOdomFrames_.clear();
+        keptWheelsFrame_.reset();
         keptEnuToMap_.reset();
     }
     else if (mapDefinedBeforeReset_ && !state_.last_solved_T_enu_to_map.has_value())
@@ -1327,6 +1398,7 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
             "scratch instead");
         mapDefinedBeforeReset_ = false;
         keptOdomFrames_.clear();
+        keptWheelsFrame_.reset();
         keptEnuToMap_.reset();
     }
     else if (state_.gtsam && !state_.stamp2frame_index.empty())
@@ -1356,6 +1428,10 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
                 keptOdomFrames_[name] = it->second.mean;
             }
         }
+        if (state_.wheels_odometry_frame)
+        {
+            keptWheelsFrame_ = state_.wheels_odometry_frame;
+        }
         // An estimated geo-reference that had converged relates ENU to {map},
         // which this reset keeps: it stays, if the first solve after it
         // confirms that {map} is the same frame.
@@ -1379,6 +1455,37 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
         }
     }
 
+    // Without {map} kept, the first pose after this reset defines it again and
+    // the odometry frames are placed anew: the keyframes finalized so far must
+    // go on through the transforms valid until now, so they close a segment.
+    // A pending frame change reaches every keyframe finalized before it, so
+    // the segments closed by earlier resets follow it too.
+    if (params_.keep_finalized_trajectory && !mapDefinedBeforeReset_)
+    {
+        if (pendingFrameChange_)
+        {
+            for (auto& seg : finalizedSegments_)
+            {
+                seg.frameChange = *pendingFrameChange_ + seg.frameChange;
+            }
+        }
+        if (!finalizedTrajectory_.empty())
+        {
+            FinalizedSegment seg;
+            seg.poses           = std::move(finalizedTrajectory_);
+            seg.T_frame_wrt_map = std::move(segmentAnchors);
+            seg.wheelsFrame     = segmentWheelsFrame;
+            if (pendingFrameChange_)
+            {
+                seg.frameChange = *pendingFrameChange_;
+            }
+            finalizedSegments_.push_back(std::move(seg));
+            finalizedTrajectory_ = mrpt::poses::CPose3DInterpolator();
+        }
+    }
+    // Taken by this reset, which is a full one whenever a change was pending:
+    pendingFrameChange_.reset();
+
     state_ = State();
     // The datum goes with the state (unless kept, see below, which may still
     // fail), so ENU poses recorded so far may refer to another one: keep only
@@ -1396,6 +1503,13 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
         std::lock_guard<std::mutex> lck(lastGeorefConvergenceMutex_);
         lastGeorefConvergence_.reset();
     }
+#if defined(MOLA_SMOOTHER_HAS_IMU_BIAS_SOURCE)
+    {
+        // The preintegration biases start again from their priors with the graph:
+        auto lck = mrpt::lockHelper(imuBiasMutex_);
+        preintBias_.reset();
+    }
+#endif
     if (fastPredictor_)
     {
         fastPredictor_->clear();
@@ -1557,6 +1671,8 @@ void StateEstimationSmoother::fuse_odometry(
 void StateEstimationSmoother::fuse_odometry_locked(
     const mrpt::obs::CObservationOdometry& odom, const std::string& odomName)
 {
+    note_input_locked(odom.timestamp);
+
     // Integrates new wheels-based odometry observations into the estimator.
     //  This is a convenience method that internally ends up calling
     //  fuse_pose(), but computing the uncertainty of odometry increments
@@ -1812,6 +1928,8 @@ void StateEstimationSmoother::update_gyro_history_bias_locked()
 
 void StateEstimationSmoother::fuse_imu_locked(const mrpt::obs::CObservationIMU& rawImu)
 {
+    note_input_locked(rawImu.timestamp);
+
     // Preintegration needs every raw reading, before any decimation below.
     if (params_.imu_preintegration.enabled)
     {
@@ -2255,6 +2373,7 @@ void StateEstimationSmoother::fuse_gnss_locked(const mrpt::obs::CObservationGPS&
         MRPT_LOG_DEBUG("[fuse_gnss]: Ignoring reading since it has no GGA data.");
         return;
     }
+    note_input_locked(gps.timestamp);
     const auto& gga = gps.getMsgByClass<mrpt::obs::gnss::Message_NMEA_GGA>();
 
     if (!gga.fields.fix_quality)
@@ -2591,6 +2710,8 @@ void StateEstimationSmoother::fuse_pose_locked(
     const mrpt::Clock::time_point& timestamp, const mrpt::poses::CPose3DPDFGaussian& pose,
     const std::string& frame_id)
 {
+    note_input_locked(timestamp);
+
     // get this numerical frame_id :
     move_wheels_odometry_frame_aside_locked(frame_id);
     const auto frame_id_idx = add_or_get_odom_frame_id(frame_id);
@@ -2729,6 +2850,7 @@ void StateEstimationSmoother::fuse_pose_locked(
         // A relative transform is the same quantity in {map} and in {odom_i}:
         // the two chains differ by one constant rigid T_map_to_odom_i, which
         // cancels in T_prev^-1 * T_now.
+        std::optional<mrpt::poses::CPose3D> poseInMap;  // see RelativePoseChain
         if (chain.last_kf.has_value() && chain.last_pose_in_odom.has_value() &&
             *chain.last_kf != this_kf_id)
         {
@@ -2777,6 +2899,32 @@ void StateEstimationSmoother::fuse_pose_locked(
                     incrCov_out(i, i)         = varAng;
                     incrCov_out(i + 3, i + 3) = varLin;
                 }
+                if (params_.relative_pose_increment_sigma_tilt > 0 &&
+                    state_.last_solved_T_enu_to_map.has_value())
+                {
+                    // Roll and pitch have an absolute reference (gravity), yaw
+                    // has none, so the increment may be held loosely about the
+                    // horizontal axes and tightly about the vertical. The
+                    // rotational error of the factor is in the vehicle frame at
+                    // this keyframe (right tangent of the increment), hence the
+                    // attitude of that frame in {enu}, from the last solve.
+                    // A previous keyframe still waiting for its first solve
+                    // only holds a copy of a neighbor's pose: the pose
+                    // dead-reckoned along this chain is used for it instead.
+                    const bool prevIsPending = state_.gtsam->newValues.exists(T(*chain.last_kf));
+                    const mrpt::poses::CPose3D& prevInMap =
+                        (prevIsPending && chain.last_pose_in_map.has_value())
+                            ? *chain.last_pose_in_map
+                            : state_.last_estimated_states.at(*chain.last_kf).pose;
+                    poseInMap = prevInMap + increment;
+                    const mrpt::poses::CPose3D enuToVehicle =
+                        *state_.last_solved_T_enu_to_map + *poseInMap;
+                    const double varTilt =
+                        mrpt::square(params_.relative_pose_increment_sigma_tilt) +
+                        mrpt::square(params_.relative_pose_increment_sigma_per_sqrt_rad) * dA;
+                    incrCov_out.block<3, 3>(0, 0) = tilt_yaw_covariance(
+                        enuToVehicle.getRotationMatrix().asEigen(), varTilt, varAng);
+                }
                 if (params_.relative_pose_increment_from_source_covariance)
                 {
                     // The covariance of the reading, in the right tangent of the
@@ -2807,6 +2955,7 @@ void StateEstimationSmoother::fuse_pose_locked(
         {
             chain.last_kf           = this_kf_id;
             chain.last_pose_in_odom = poseSanitized;
+            chain.last_pose_in_map  = poseInMap;
         }
         chain.last_stamp = timestamp;
 
@@ -2841,6 +2990,8 @@ void StateEstimationSmoother::fuse_twist_locked(
     const mrpt::Clock::time_point& timestamp, const mrpt::math::TTwist3D& twist,
     const mrpt::math::CMatrixDouble66& twistCov)
 {
+    note_input_locked(timestamp);
+
     const gtsam::Vector3 v    = {twist.vx, twist.vy, twist.vz};
     const gtsam::Vector3 w    = {twist.wx, twist.wy, twist.wz};
     gtsam::Matrix3       vCov = twistCov.asEigen().block<3, 3>(0, 0);
@@ -2948,8 +3099,19 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
         }
     }
 
+    // The gyroscope rotation from that keyframe to the query, read once: it
+    // decides the limit below and rotates the extrapolations from that keyframe.
+    std::optional<Eigen::Matrix3d> gyroRKf;
+    if (closesFrameIdx.has_value())
+    {
+        gyroRKf = gyro_rotation_for_prediction(
+            params_, gyroHistory_.get(), mrpt::Clock::toDouble(closestFrameStamp),
+            mrpt::Clock::toDouble(timestamp));
+    }
+
     // Check maximum extrapolation time:
-    if (!closesFrameIdx.has_value() || closestFrameDt > params_.max_time_to_use_velocity_model)
+    if (!closesFrameIdx.has_value() ||
+        *closestFrameDt > prediction_max_time(params_, gyroRKf.has_value()))
     {
         MRPT_LOG_DEBUG_FMT(
             "[estimated_navstate] Could not find any nearby frame near requested t=%.03f",
@@ -3028,11 +3190,9 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
             // forward with the configured kinematic model, propagating covariance.
             mrpt::poses::CPose3DPDFGaussian anchorPose;
             anchorPose.copyFrom(retKf.pose);
-            const auto gyroR = gyro_rotation_for_prediction(
-                params_, gyroHistory_.get(), mrpt::Clock::toDouble(closestFrameStamp),
-                mrpt::Clock::toDouble(timestamp));
-            auto mapPdf = extrapolate_pose_pdf(
-                params_, anchorPose, ret.twist, anchorTwistCov, closestFrameDtSigned, true, gyroR);
+            const auto& gyroR  = gyroRKf;
+            auto        mapPdf = extrapolate_pose_pdf(
+                       params_, anchorPose, ret.twist, anchorTwistCov, closestFrameDtSigned, true, gyroR);
             apply_pose_sigma_floor(params_, mapPdf);
             ret.pose.copyFrom(mapPdf);
             navstate_dump_row(timestamp, closestFrameDtSigned, ret);
@@ -3049,11 +3209,9 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
             }
             mrpt::poses::CPose3DPDFGaussian anchorPose;
             anchorPose.copyFrom(retKf.pose);
-            const auto gyroR = gyro_rotation_for_prediction(
-                params_, gyroHistory_.get(), mrpt::Clock::toDouble(closestFrameStamp),
-                mrpt::Clock::toDouble(timestamp));
-            const auto mapPdf = extrapolate_pose_pdf(
-                params_, anchorPose, ret.twist, anchorTwistCov, closestFrameDtSigned, true, gyroR);
+            const auto& gyroR  = gyroRKf;
+            const auto  mapPdf = extrapolate_pose_pdf(
+                 params_, anchorPose, ret.twist, anchorTwistCov, closestFrameDtSigned, true, gyroR);
             auto enuPdf = georef->T_enu_to_map + mapPdf;
             apply_pose_sigma_floor(params_, enuPdf);
             ret.pose.copyFrom(enuPdf);
@@ -3096,11 +3254,9 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
             }
             mrpt::poses::CPose3DPDFGaussian anchorPose;
             anchorPose.copyFrom(retKf.pose);
-            const auto gyroR = gyro_rotation_for_prediction(
-                params_, gyroHistory_.get(), mrpt::Clock::toDouble(closestFrameStamp),
-                mrpt::Clock::toDouble(timestamp));
-            const auto mapPred = extrapolate_pose_pdf(
-                params_, anchorPose, ret.twist, anchorTwistCov, closestFrameDtSigned, true, gyroR);
+            const auto& gyroR   = gyroRKf;
+            const auto  mapPred = extrapolate_pose_pdf(
+                 params_, anchorPose, ret.twist, anchorTwistCov, closestFrameDtSigned, true, gyroR);
             // Transform the {map}-frame prediction into {odom_i}: pred (-) T_frame_wrt_map.
             // The floor goes on AFTER the conversion: it is a statement about the
             // frame the caller asked for, and the composition mixes the angular
@@ -3116,7 +3272,12 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
         const auto&  rawAnchor = itRaw->second;
         const double dtPred    = mrpt::system::timeDifference(rawAnchor.stamp, timestamp);
 
-        if (std::abs(dtPred) > params_.max_time_to_use_velocity_model)
+        // The gyroscope rotation since that pose, read once for the limit and the
+        // extrapolation.
+        const auto gyroR = gyro_rotation_for_prediction(
+            params_, gyroHistory_.get(), mrpt::Clock::toDouble(rawAnchor.stamp),
+            mrpt::Clock::toDouble(timestamp));
+        if (std::abs(dtPred) > prediction_max_time(params_, gyroR.has_value()))
         {
             return {};
         }
@@ -3124,9 +3285,6 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
         // The anchor is the front end's own near-exact pose in {odom_i}, so
         // prediction uncertainty is dominated by the one-step extrapolation, not
         // the absolute {map}-frame keyframe covariance.
-        const auto gyroR = gyro_rotation_for_prediction(
-            params_, gyroHistory_.get(), mrpt::Clock::toDouble(rawAnchor.stamp),
-            mrpt::Clock::toDouble(timestamp));
         mrpt::poses::CPose3DPDFGaussian rawPdf;
         const auto                      itRes = state_.prediction_residuals.find(requestedFrameIdx);
         if (params_.predict_covariance_from_residuals &&
@@ -3134,13 +3292,36 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
             itRes->second.count >= MIN_PREDICTION_RESIDUALS)
         {
             rawPdf = extrapolate_pose_pdf(
-                params_, rawAnchor.pose, ret.twist, twist_cov_from_residuals(itRes->second.varRate),
+                params_, rawAnchor.pose, ret.twist,
+                prediction_twist_cov_from_residuals(
+                    params_, itRes->second.varRate, anchorTwistCov, state_.last_input_gap_end,
+                    rawAnchor.stamp),
                 dtPred, false /* no random walk: in the residuals already */, gyroR);
         }
         else
         {
             rawPdf = extrapolate_pose_pdf(
                 params_, rawAnchor.pose, ret.twist, anchorTwistCov, dtPred, true, gyroR);
+        }
+        if (prediction_split_dump_enabled())
+        {
+            const bool fromResiduals = params_.predict_covariance_from_residuals &&
+                                       itRes != state_.prediction_residuals.end() &&
+                                       itRes->second.count >= MIN_PREDICTION_RESIDUALS;
+            std::array<double, 6> varRate{};
+            long                  resCount = 0;
+            if (itRes != state_.prediction_residuals.end())
+            {
+                varRate  = itRes->second.varRate;
+                resCount = static_cast<long>(itRes->second.count);
+            }
+            prediction_split_dump(
+                params_, timestamp, frame_id, rawAnchor.pose, ret.twist,
+                fromResiduals ? prediction_twist_cov_from_residuals(
+                                    params_, varRate, anchorTwistCov, state_.last_input_gap_end,
+                                    rawAnchor.stamp)
+                              : anchorTwistCov,
+                fromResiduals, resCount, varRate, dtPred, gyroR, rawPdf.cov);
         }
         apply_pose_sigma_floor(params_, rawPdf);
         ret.pose.copyFrom(rawPdf);
@@ -3167,6 +3348,15 @@ std::optional<mrpt::poses::CPose3DInterpolator> StateEstimationSmoother::estimat
         return {};
     }
     auto lck = mrpt::lockHelper(stateMutex_);
+
+    // Solve whatever is still pending first. A keyframe created after the last
+    // solve holds its neighbor's value until one runs: e.g. the last pose of an
+    // offline run, fused after the front end's last query, would otherwise be
+    // served as a copy of the previous one.
+    if (has_pending_updates_locked())
+    {
+        process_pending_gtsam_updates_locked();
+    }
 
     // The stored poses are keyframe poses in the reference frame. For an
     // odometry frame they are converted with the LATEST estimate of
@@ -3215,6 +3405,48 @@ std::optional<mrpt::poses::CPose3DInterpolator> StateEstimationSmoother::estimat
         }
         return T_frame_wrt_map ? (pInMap - *T_frame_wrt_map).asTPose() : pInMap.asTPose();
     };
+
+    // Segments closed by a full reset and not yet carried into the current {map}
+    // (see merge_closed_segments_locked()): in their own {map}, through the
+    // transforms valid when each was closed.
+    for (const auto& seg : finalizedSegments_)
+    {
+        std::optional<mrpt::poses::CPose3D> T_seg_frame_wrt_map;
+        if (T_frame_wrt_map)
+        {
+            if (const auto it = seg.T_frame_wrt_map.find(frame_id); it != seg.T_frame_wrt_map.end())
+            {
+                T_seg_frame_wrt_map = it->second;
+            }
+        }
+        for (const auto& [t, p] : seg.poses)
+        {
+            if (!inRange(t))
+            {
+                continue;
+            }
+            const auto pInMap = mrpt::poses::CPose3D(p);
+            if (T_enu_to_map)
+            {
+                // ENU: the best available answer.
+                ret.insert(t, toRequestedFrame(pInMap));
+            }
+            else if (T_frame_wrt_map && !T_seg_frame_wrt_map)
+            {
+                // A frame unknown then: the latest transform, as the best
+                // available answer, with the change all other frames follow.
+                ret.insert(t, (seg.frameChange + (pInMap - *T_frame_wrt_map)).asTPose());
+            }
+            else if (T_seg_frame_wrt_map)
+            {
+                ret.insert(t, (seg.frameChange + (pInMap - *T_seg_frame_wrt_map)).asTPose());
+            }
+            else
+            {
+                ret.insert(t, (seg.frameChange + pInMap).asTPose());
+            }
+        }
+    }
 
     for (const auto& [t, p] : finalizedTrajectory_)
     {
@@ -3928,6 +4160,20 @@ void StateEstimationSmoother::note_input_stamp(
     inputStamps_.note(source, t);
 }
 
+void StateEstimationSmoother::note_input_locked(const mrpt::Clock::time_point& t)
+{
+    auto& newest = state_.newest_input_stamp;
+    if (newest.has_value() &&
+        mrpt::system::timeDifference(*newest, t) > params_.max_time_to_use_velocity_model)
+    {
+        state_.last_input_gap_end = t;
+    }
+    if (!newest.has_value() || t > *newest)
+    {
+        newest = t;
+    }
+}
+
 // A wrong stamp ahead of the present must be told apart from a source that is
 // just ahead of slow inputs between their readings, or one back after a gap:
 // so both a jump over its own previous reading and a lead over the newest
@@ -4376,7 +4622,8 @@ void StateEstimationSmoother::solve_locked()
     // The latest bias estimate is the linearization point of new links.
     if (params_.imu_preintegration.enabled)
     {
-        auto& g = *state_.gtsam;
+        auto&                        g = *state_.gtsam;
+        std::optional<frame_index_t> newestBiasKf;
         for (const auto& [kfIdx, kf] : state_.last_estimated_states)
         {
             if (!optValues.exists(Z(kfIdx)))
@@ -4388,6 +4635,7 @@ void StateEstimationSmoother::solve_locked()
             {
                 g.lastBias      = optValues.at<gtsam::imuBias::ConstantBias>(Z(kfIdx));
                 g.lastBiasStamp = ts;
+                newestBiasKf    = kfIdx;
             }
             for (size_t k = 0; k < g.extraGyros.size(); k++)
             {
@@ -4401,6 +4649,10 @@ void StateEstimationSmoother::solve_locked()
             }
         }
         update_gyro_history_bias_locked();
+        if (params_.imu_bias_from_preintegration && newestBiasKf)
+        {
+            share_preintegration_bias_locked(*newestBiasKf);
+        }
     }
 
     // Retrieve the latest estimate and save it into "state_.last_estimated_state":
@@ -4692,6 +4944,10 @@ void StateEstimationSmoother::solve_locked()
             }
             state_.gtsam->odomFrameCovPending[odomFrameIdx] = T_map2_odom_i;
         }
+    }
+    if (params_.keep_finalized_trajectory && !finalizedSegments_.empty())
+    {
+        merge_closed_segments_locked();
     }
 
     if (NAVSTATE_PRINT_FG)
@@ -5731,6 +5987,64 @@ void StateEstimationSmoother::attach_extra_gyro_factors_locked()
     }
 }
 
+bool StateEstimationSmoother::has_pending_updates_locked() const
+{
+    const auto& g = *state_.gtsam;
+    if (!g.newFactors.empty() || !g.newValues.empty() || !g.pendingKinematic.empty() ||
+        !g.factorsToRemove.empty())
+    {
+        return true;
+    }
+    if (!params_.imu_preintegration.enabled)
+    {
+        return false;
+    }
+
+    // A link waits until the newest reading reaches its later keyframe:
+    const auto& kf2stamp      = state_.stamp2frame_index.getInverseMap();
+    const auto  readingsCover = [&](const GtsamImpl::frame_pair_t& link, double newest)
+    {
+        const auto ia = kf2stamp.find(link.first);
+        const auto ib = kf2stamp.find(link.second);
+        if (ia == kf2stamp.end() || ib == kf2stamp.end())
+        {
+            return false;  // the link is gone: dropped without a factor
+        }
+        return newest >= std::max(key_stamp_seconds(ia->second), key_stamp_seconds(ib->second));
+    };
+
+    const bool unitsKnown = accScale_ != 0 || params_.imu_preintegration.gyro_only;
+    if (g.pimParams && !g.rawImu.empty() && unitsKnown)
+    {
+        const double newest = g.rawImu.back().t;
+        for (const auto& link : g.imuLinksAwaiting)
+        {
+            if (readingsCover(link, newest))
+            {
+                return true;
+            }
+        }
+    }
+    if (g.ahrsParams)
+    {
+        for (const auto& s : g.extraGyros)
+        {
+            if (s.label.empty() || s.raw.empty())
+            {
+                continue;
+            }
+            for (const auto& link : s.linksAwaiting)
+            {
+                if (readingsCover(link, s.raw.back().t))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void StateEstimationSmoother::attach_imu_factors_locked()
 {
     auto&       g  = *state_.gtsam;
@@ -5932,6 +6246,7 @@ std::shared_ptr<const Snapshot> StateEstimationSmoother::build_snapshot_locked()
             snap->predictionVarRate[id] = res.varRate;
         }
     }
+    snap->lastInputGapEnd = state_.last_input_gap_end;
 
     snap->geoReference        = state_.geo_reference;
     snap->currentGeoReference = get_geo_reference_locked();
@@ -6518,12 +6833,18 @@ void StateEstimationSmoother::publishEstimatedGeoreferencing()
 
 std::vector<std::string> StateEstimationSmoother::imu_bias_sensor_labels() const
 {
-    if (!params_.imu_bias_tracking)
+    auto                     lck = mrpt::lockHelper(imuBiasMutex_);
+    std::vector<std::string> labels;
+    if (params_.imu_bias_tracking)
     {
-        return {};
+        labels = imuBiasTracker_.sensor_labels();
     }
-    auto lck = mrpt::lockHelper(imuBiasMutex_);
-    return imuBiasTracker_.sensor_labels();
+    if (preintBias_ &&
+        std::find(labels.begin(), labels.end(), preintBias_->sensor_label) == labels.end())
+    {
+        labels.push_back(preintBias_->sensor_label);
+    }
+    return labels;
 }
 
 mola::ImuBias StateEstimationSmoother::to_imu_bias(
@@ -6548,12 +6869,29 @@ mola::ImuBias StateEstimationSmoother::to_imu_bias(
 std::optional<mola::ImuBias> StateEstimationSmoother::imu_bias_impl(
     const std::string& sensorLabel, const std::optional<mrpt::Clock::time_point>& t) const
 {
+    auto lck = mrpt::lockHelper(imuBiasMutex_);
+    // The preintegrated IMU: its biases from the solved graph, if offered.
+    if (preintBias_ && preintBias_->sensor_label == sensorLabel)
+    {
+        ImuBias b = *preintBias_;
+        if (t && *t >= b.timestamp)
+        {
+            // Random-walk propagation to the requested time:
+            const double dt = std::chrono::duration<double>(*t - b.timestamp).count();
+            for (int i = 0; i < 3; i++)
+            {
+                b.gyro_cov(i, i) += mrpt::square(b.gyro_random_walk) * dt;
+                b.acc_cov(i, i) += mrpt::square(b.acc_random_walk) * dt;
+            }
+            b.timestamp = *t;
+        }
+        return b;
+    }
     if (!params_.imu_bias_tracking)
     {
         return std::nullopt;
     }
-    auto       lck = mrpt::lockHelper(imuBiasMutex_);
-    const auto e   = imuBiasTracker_.estimate(sensorLabel);
+    const auto e = imuBiasTracker_.estimate(sensorLabel);
     if (!e)
     {
         return std::nullopt;
@@ -6586,7 +6924,11 @@ void StateEstimationSmoother::advertise_imu_biases()
         auto lck = mrpt::lockHelper(imuBiasMutex_);
         for (const auto& label : imuBiasUpdatedLabels_)
         {
-            if (const auto e = imuBiasTracker_.estimate(label); e)
+            if (preintBias_ && preintBias_->sensor_label == label)
+            {
+                biases.push_back(*preintBias_);
+            }
+            else if (const auto e = imuBiasTracker_.estimate(label); e)
             {
                 biases.push_back(to_imu_bias(label, *e));
             }
@@ -6737,8 +7079,118 @@ void StateEstimationSmoother::publish_imu_bias_diagnostics()
     }
 }
 
+void StateEstimationSmoother::share_preintegration_bias_locked(const size_t newestBiasKf)
+{
+    // stateMutex_ is held; imuBiasMutex_ is a leaf, taken only below.
+    const auto& g  = *state_.gtsam;
+    const auto& ip = params_.imu_preintegration;
+    if (g.rawImuLabel.empty() || accScale_ <= 0)
+    {
+        return;  // no IMU yet, or its units still unknown
+    }
+    const auto   kf    = static_cast<frame_index_t>(newestBiasKf);
+    const auto   stamp = state_.stamp2frame_index.inverse(kf);
+    const double t     = key_stamp_seconds(stamp);
+
+    // The marginal covariance costs a query of the Bayes tree: at most once per
+    // second of data, even if it fails. Until the first success, the priors
+    // stand for it; after a failure, the last one does.
+    bool needCov = false;
+    {
+        auto lck = mrpt::lockHelper(imuBiasMutex_);
+        needCov  = !preintBias_ || preintBias_->sensor_label != g.rawImuLabel ||
+                  preintBiasCovStamp_ < 0 || t < preintBiasCovStamp_ ||
+                  t - preintBiasCovStamp_ >= 1.0;
+    }
+    std::optional<gtsam::Matrix> cov;
+    if (needCov)
+    {
+        try
+        {
+            cov = g.smoother->marginalCovariance(Z(kf));
+        }
+        catch (const std::exception& e)
+        {
+            MRPT_LOG_THROTTLE_WARN_STREAM(
+                10.0, "[imu_bias_from_preintegration] Marginal of the bias failed: " << e.what());
+        }
+    }
+
+    const bool freshCov = cov && cov->rows() == 6 && cov->cols() == 6;
+
+    // Accelerometer bias back into the units of the readings:
+    const double accScale = accScale_;
+
+    auto lck = mrpt::lockHelper(imuBiasMutex_);
+    if (!preintBias_ || preintBias_->sensor_label != g.rawImuLabel)
+    {
+        preintBias_.emplace();
+        preintBias_->sensor_label = g.rawImuLabel;
+        preintBias_->gyro_cov.setDiagonal(mrpt::square(ip.initial_gyro_bias_sigma));
+        preintBias_->acc_cov.setDiagonal(mrpt::square(ip.initial_accel_bias_sigma / accScale));
+        preintBiasFirstStamp_ = t;
+        MRPT_LOG_INFO_STREAM(
+            "[imu_bias_from_preintegration] Offering the preintegration biases of IMU '"
+            << g.rawImuLabel << "' to other modules, as measured after "
+            << params_.imu_bias_from_preintegration_min_time << " s");
+    }
+    auto&       b      = *preintBias_;
+    const auto& gyro   = g.lastBias.gyroscope();
+    const auto& acc    = g.lastBias.accelerometer();
+    b.gyro             = {gyro.x(), gyro.y(), gyro.z()};
+    b.acc              = {acc.x() / accScale, acc.y() / accScale, acc.z() / accScale};
+    b.gyro_random_walk = ip.gyro_bias_random_walk;
+    b.acc_random_walk  = ip.accel_bias_random_walk / accScale;
+    if (!freshCov && b.timestamp != mrpt::Clock::time_point() && stamp > b.timestamp)
+    {
+        // Without a new marginal, the served one grows by the random walk up to
+        // the new stamp, as imu_bias_impl() does for later query times:
+        const double dt = std::chrono::duration<double>(stamp - b.timestamp).count();
+        for (int i = 0; i < 3; i++)
+        {
+            b.gyro_cov(i, i) += mrpt::square(b.gyro_random_walk) * dt;
+            b.acc_cov(i, i) += mrpt::square(b.acc_random_walk) * dt;
+        }
+    }
+    b.timestamp = stamp;
+    if (needCov)
+    {
+        preintBiasCovStamp_ = t;
+    }
+    if (freshCov)
+    {
+        // gtsam::imuBias::ConstantBias tangent order: accelerometer, gyroscope.
+        for (int r = 0; r < 3; r++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                b.acc_cov(r, c)  = (*cov)(r, c) / mrpt::square(accScale);
+                b.gyro_cov(r, c) = (*cov)(3 + r, 3 + c);
+            }
+        }
+    }
+    const bool wasMeasured = b.last_update.has_value();
+    if (t - preintBiasFirstStamp_ >= params_.imu_bias_from_preintegration_min_time)
+    {
+        b.last_update = stamp;
+        if (!wasMeasured)
+        {
+            MRPT_LOG_INFO_FMT(
+                "[imu_bias_from_preintegration] IMU '%s' biases now offered as measured: gyro "
+                "[%.4f %.4f %.4f] deg/s, acc [%.4f %.4f %.4f] (sigma %.4f deg/s, %.4f)",
+                b.sensor_label.c_str(), mrpt::RAD2DEG(b.gyro.x), mrpt::RAD2DEG(b.gyro.y),
+                mrpt::RAD2DEG(b.gyro.z), b.acc.x, b.acc.y, b.acc.z,
+                mrpt::RAD2DEG(
+                    std::sqrt(std::max({b.gyro_cov(0, 0), b.gyro_cov(1, 1), b.gyro_cov(2, 2)}))),
+                std::sqrt(std::max({b.acc_cov(0, 0), b.acc_cov(1, 1), b.acc_cov(2, 2)})));
+        }
+    }
+    imuBiasUpdatedLabels_.insert(b.sensor_label);
+}
+
 #else  // no ImuBiasSource: tracking disabled
 
+void StateEstimationSmoother::share_preintegration_bias_locked(const size_t) {}
 void StateEstimationSmoother::imu_bias_add_reading(const mrpt::obs::CObservationIMU&) {}
 void StateEstimationSmoother::imu_bias_add_pose(
     const mrpt::Clock::time_point&, const mrpt::poses::CPose3D&, const std::string&)

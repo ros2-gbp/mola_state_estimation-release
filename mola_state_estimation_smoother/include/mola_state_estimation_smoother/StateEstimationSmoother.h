@@ -192,6 +192,14 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     void reset_motion();
 #endif
 
+    /** The live state cannot be re-expressed in another frame: returns false,
+     * so the caller resets the estimator. The trajectory already finalized
+     * (see estimated_trajectory()) does follow the change: the full reset that
+     * comes next applies it to every keyframe recorded until then. A
+     * reset_motion() right after it falls back to a full reset, since kept
+     * frames would not match the poses fused next. */
+    bool transform_frame(const mrpt::poses::CPose3D& b) override;
+
 #if defined(MOLA_SMOOTHER_HAS_IMU_BIAS_SOURCE)
     /** \name ImuBiasSource (with `imu_bias_tracking`)
      *  @{ */
@@ -307,8 +315,10 @@ class StateEstimationSmoother : public mola::NavStateFilter,
      *  Returns the smoothed trajectory: each keyframe's pose as it was when it
      *  left the sliding window, i.e. after every measurement the window could
      *  bring to bear on it, plus the keyframes still inside the window at their
-     *  current value. This is a different quantity from estimated_navstate(),
-     *  which anchors on the newest keyframe and extrapolates: the newest state
+     *  current value, after solving whatever is still pending (e.g. the last
+     *  poses of an offline run, fused after its last query). This is a
+     *  different quantity from estimated_navstate(), which anchors on the
+     *  newest keyframe and extrapolates: the newest state
      *  is the least optimized one, the oldest is the most.
      *
      *  Only keyframes holding a pose or odometry observation are returned:
@@ -322,6 +332,19 @@ class StateEstimationSmoother : public mola::NavStateFilter,
      *  {map} itself moves with respect to ENU while that estimate is refined;
      *  keyframes finalized before the geo-reference converged, and those still
      *  in the window, use the latest one.
+     *
+     *  A full reset redefines {map} and where each odometry frame sits in it.
+     *  Once an odometry frame known at the reset is estimated in the new {map},
+     *  the keyframes finalized before it are carried into that {map} through
+     *  the frame (as of the reset in the old {map}, with every frame change
+     *  that transform_frame() received after them, as the front end applies it
+     *  to its own poses), and are served as the others from then on: one
+     *  trajectory, with no step at the reset, in every frame. Until then they
+     *  keep the transforms valid at the reset: an odometry frame known then
+     *  serves them through its estimate at that moment (a frame unknown then,
+     *  through its latest one), with those frame changes applied. In {map}
+     *  they stay in the {map} of their own segment, with those changes
+     *  applied; in ENU they use the latest T_enu_to_map.
      */
     [[nodiscard]] std::optional<mrpt::poses::CPose3DInterpolator> estimated_trajectory(
         const mrpt::Clock::time_point& start_time, const mrpt::Clock::time_point& end_time,
@@ -473,6 +496,12 @@ class StateEstimationSmoother : public mola::NavStateFilter,
         };
         std::map<odometry_frameid_t, RawSourcePose> last_raw_pose_by_source;
 
+        /// Newest stamp of a reading of any input, and the stamp of the reading
+        /// that ended the latest gap longer than max_time_to_use_velocity_model
+        /// in all of them (see prediction_twist_cov_from_residuals()).
+        std::optional<mrpt::Clock::time_point> newest_input_stamp;
+        std::optional<mrpt::Clock::time_point> last_input_gap_end;
+
         /// Per odometry source: running mean of the squared one-step prediction
         /// error per unit time squared, in twist order (vx vy vz wx wy wz).
         struct PredictionResiduals
@@ -493,6 +522,12 @@ class StateEstimationSmoother : public mola::NavStateFilter,
             std::optional<frame_index_t>                   anchor_kf;
             std::optional<frame_index_t>                   last_kf;
             std::optional<mrpt::poses::CPose3DPDFGaussian> last_pose_in_odom;
+
+            /// Pose of `last_kf` in the reference frame as dead-reckoned from
+            /// the keyframe before it, when its increment got a tilt/yaw
+            /// covariance (relative_pose_increment_sigma_tilt). Stands in for
+            /// its estimate until that keyframe goes through a solver update.
+            std::optional<mrpt::poses::CPose3D> last_pose_in_map;
 
             /// Timestamp of the last accepted sample: readings not strictly
             /// newer are dropped, since the chain tail is what the next
@@ -760,6 +795,13 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     void                  queue_imu_bias_updates_locked(const std::vector<std::string>& labels);
     /// A motion hint to the tracker, counted (imuBiasMutex_ held).
     void imu_bias_add_hint_locked(double t, bool isStatic);
+
+    /// The preintegrated IMU's biases (imu_bias_from_preintegration), under imuBiasMutex_.
+    std::optional<ImuBias> preintBias_;
+    /// Stamp [s] of the first solved keyframe with a bias state, and of the last
+    /// marginal query (successful or not).
+    double preintBiasFirstStamp_ = -1;
+    double preintBiasCovStamp_   = -1;
 #endif
     std::atomic_size_t imuBiasHintsStatic_{0};
     std::atomic_size_t imuBiasHintsMoving_{0};
@@ -781,7 +823,30 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     /// each recorded at the moment it left the window. Only filled when
     /// `keep_finalized_trajectory` is set. Kept outside State so that a reset
     /// of the factor graph does not discard the history already collected.
+    /// Since the last full reset only: the earlier ones are in
+    /// finalizedSegments_.
     mrpt::poses::CPose3DInterpolator finalizedTrajectory_;
+    /// Keyframes finalized before a full reset, which redefines {map} and the
+    /// odometry frames in it: each segment keeps the transforms valid when it
+    /// was closed, to serve its poses in another frame, until
+    /// merge_closed_segments_locked() carries it into the current {map}.
+    struct FinalizedSegment
+    {
+        /// In the {map} of this segment.
+        mrpt::poses::CPose3DInterpolator poses;
+        /// T_frame_wrt_map of each odometry frame known at the reset, by name.
+        std::map<std::string, mrpt::poses::CPose3D> T_frame_wrt_map;
+        /// Which of those frames was the wheel odometry's, if any: after the
+        /// reset its name may go to another source.
+        std::optional<std::string> wheelsFrame;
+        /// Frame changes received by transform_frame() since its keyframes
+        /// were recorded, composed.
+        mrpt::poses::CPose3D frameChange;
+    };
+    std::vector<FinalizedSegment> finalizedSegments_;
+    /// transform_frame() changes not applied yet, composed; the next reset
+    /// takes them.
+    std::optional<mrpt::poses::CPose3D> pendingFrameChange_;
     /// Recent accelerometer readings of the preintegrated IMU (stamp [s], in
     /// the vehicle frame), read by level_enu_to_map_locked(). Kept outside
     /// State: a front end that levels itself from the IMU resets the estimator
@@ -813,6 +878,8 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     /// the last reset that kept the frames: a frame created again starts
     /// anchored there.
     std::map<std::string, mrpt::poses::CPose3D> keptOdomFrames_;
+    /// Which of keptOdomFrames_ is the wheel odometry's, if any.
+    std::optional<std::string> keptWheelsFrame_;
     /// Rotation of T_enu_to_map kept by reset_motion(): the leveling that
     /// preintegration used, with the azimuth as last solved. Leveling again
     /// while moving would read the vehicle's own acceleration as gravity.
@@ -845,6 +912,10 @@ class StateEstimationSmoother : public mola::NavStateFilter,
 
     /// The gyroscope bias of the first preintegrated IMU, to gyroHistory_.
     void update_gyro_history_bias_locked();
+
+    /// Offers the preintegration biases of the newest solved keyframe as a
+    /// mola::ImuBiasSource (Parameters::imu_bias_from_preintegration).
+    void share_preintegration_bias_locked(size_t newestBiasKf);
 
     /// Builds an immutable Snapshot of the current solution (newest keyframe
     /// anchor + frame transforms + georef). Assumes stateMutex_ is held.
@@ -899,6 +970,9 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     /// Records the stamp of a reading of any input other than fuse_pose().
     void note_input_stamp(const std::string& source, const mrpt::Clock::time_point& t);
 
+    /// Records the stamp of a reading of any input, for State::last_input_gap_end.
+    void note_input_locked(const mrpt::Clock::time_point& t);
+
     /// False if a fuse_pose() reading must be dropped for its stamp, see
     /// Parameters::pose_max_lead_time; otherwise, its stamp is recorded.
     [[nodiscard]] bool accept_pose_stamp(
@@ -935,6 +1009,10 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     // ---- _locked variants: assume stateMutex_ is already held by the caller ----
     /// keepFrames: see reset_motion().
     void reset_locked(bool keepFrames);
+    /// Moves the keyframes of closed segments into finalizedTrajectory_, in the
+    /// current {map}, once an odometry frame known at their reset is estimated
+    /// in it.
+    void merge_closed_segments_locked();
     void reinitialize_gtsam_locked();
     void fuse_pose_locked(
         const mrpt::Clock::time_point& timestamp, const mrpt::poses::CPose3DPDFGaussian& pose,
@@ -1083,6 +1161,11 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     /// raw readings now cover.
     void attach_imu_factors_locked();
     void attach_extra_gyro_factors_locked();
+
+    /// Whether a solve has something to add: queued factors, values, links or
+    /// removals, or an IMU link whose readings now cover it (attached by the
+    /// next solve, with the same conditions as attach_imu_factors_locked()).
+    [[nodiscard]] bool has_pending_updates_locked() const;
 
     void remove_kinematic_factor_between(const frame_index_t from, const frame_index_t to);
 

@@ -160,7 +160,8 @@ class Parameters
 
     /** Valid estimations will be extrapolated only up to this time since the
      * last incorporated observation. If a request is done farther away, an
-     * empty estimation will be returned.
+     * empty estimation will be returned. Predictions whose rotation the
+     * gyroscope readings cover may go up to imu_propagation_max_time instead.
      */
     double max_time_to_use_velocity_model = 2.0;  // [s]
 
@@ -330,6 +331,29 @@ class Parameters
      * [rad] */
     double relative_pose_increment_sigma_ang = 1e-5;  // [rad]
 
+    /** If > 0, the angular sigma of an increment depends on the axis: this
+     * value for rotations about the two horizontal axes (tilt: roll and
+     * pitch, which gravity also observes through an IMU), and
+     * relative_pose_increment_sigma_ang for rotations about the vertical (yaw,
+     * which only the odometry source observes). 0 (default) = disabled:
+     * relative_pose_increment_sigma_ang applies to the three axes.
+     *
+     * The vertical is the z axis of {enu}. It is expressed in the vehicle
+     * frame at the newer keyframe of the increment, which is where the
+     * rotational error of the factor lives, from the smoother's own estimates
+     * as of its last solver update: T_enu_to_map (the identity, i.e. the z axis
+     * of the reference frame, while nothing observes gravity) and the pose of
+     * the older keyframe of the increment, composed with the increment (with
+     * the increments since the last solved keyframe, if several readings are
+     * fused between two solver updates). It is evaluated once, when the factor
+     * is created, and not revised afterwards.
+     * Before the first successful solver update (also after a reset),
+     * relative_pose_increment_sigma_ang applies to the three axes.
+     *
+     * relative_pose_increment_sigma_per_sqrt_rad adds to both sigmas. Ignored
+     * with relative_pose_increment_from_source_covariance. [rad] */
+    double relative_pose_increment_sigma_tilt = 0.0;  // [rad]
+
     /** Growth of the per-increment linear uncertainty with the distance the
      * increment spans, as a random walk: the asserted variance is
      * `relative_pose_increment_sigma_lin^2 + k^2 * distance`. A dead-reckoned
@@ -415,6 +439,12 @@ class Parameters
      * cover the interval, the constant-twist model is used. The IMU is the
      * first one matching imu_preintegration.sensor_label_re. */
     bool imu_propagation = true;
+
+    /** With imu_propagation, the longest extrapolation [s] from a prediction's
+     * anchor when the gyroscope readings cover the interval, e.g. scans missing
+     * while the IMU keeps streaming. Other predictions keep
+     * max_time_to_use_velocity_model; the larger of both applies. */
+    double imu_propagation_max_time = 3.0;
 
     /** If true, the covariance of a prediction in an odometry source's own
      * frame (the motion prior a front end such as a LiDAR odometry receives)
@@ -597,6 +627,21 @@ class Parameters
 
     /// mola::imu::ImuBiasTracker::Parameters (empty: its defaults).
     mrpt::containers::yaml imu_bias_tracker = mrpt::containers::yaml::Map();
+
+    /** If true and IMU preintegration is on, the biases it estimates for the
+     * preintegrated IMU (those of the newest solved keyframe, in its sensor
+     * frame) are offered to other modules as a mola::ImuBiasSource, e.g. to the
+     * LiDAR odometry front end for its de-skew and gravity alignment. For that
+     * IMU they replace the tracker estimates of `imu_bias_tracking`, which is
+     * not needed for this. The accelerometer bias is in the units of the
+     * readings (see imu_preintegration.accel_scale). Default on. */
+    bool imu_bias_from_preintegration = true;
+
+    /** The biases above are offered as measured (mola::ImuBias::last_update set)
+     * only once this long [s] has passed since the first solved bias state of
+     * the preintegrated IMU (its first solve after a start or reset); until then
+     * they are offered as a prior, which consumers do not apply. */
+    double imu_bias_from_preintegration_min_time = 5.0;
 
     /** IMU preintegration between consecutive keyframes: every kinematic link
      * whose interval is covered by raw readings gets an on-manifold

@@ -98,7 +98,8 @@ params:
   # Valid estimations will be extrapolated only up to this time since the
   # last incorporated observation. If a request is done farther away, an
   # empty estimation will be returned.
-  # Beyond this time, empty estimations will be returned.
+  # Beyond this time, empty estimations will be returned, except for predictions whose
+  # rotation the gyroscope readings cover (see imu_propagation_max_time).
   # (KITTI360 test_3 has some blackouts >=1.0 seconds while angular acceleration is high, so
   #  this threshold must be < 1.0 s for that dataset)
   max_time_to_use_velocity_model: ${MOLA_MAX_TIME_TO_USE_VELOCITY_MODEL|0.75}
@@ -195,12 +196,20 @@ params:
   # Predict the rotation since the anchor of each prediction with the gyroscope
   # readings received since then (falls back to the constant twist without them).
   imu_propagation: ${MOLA_NAVSTATE_IMU_PROPAGATION|true}
+  # With imu_propagation, predict up to this long [s] after the anchor when the
+  # gyroscope readings cover the interval (e.g. scans missing while the IMU keeps
+  # streaming); max_time_to_use_velocity_model still bounds the other predictions.
+  # 3 s: a 2 s outage leaves 2.1 s between scans at 10 Hz.
+  imu_propagation_max_time: ${MOLA_NAVSTATE_IMU_PROPAGATION_MAX_TIME|3.0}
 
   # Covariance of a prediction in an odometry source's own frame (the motion
   # prior a LiDAR odometry front end receives): from that source's measured
   # one-step prediction errors (running mean, time constant in seconds), not
   # from the graph's twist marginal, which mostly reflects how loosely the
-  # kinematic factors tie velocities to poses.
+  # kinematic factors tie velocities to poses. Exception: while the window holds
+  # a gap in every input longer than max_time_to_use_velocity_model, no twist
+  # variance of the prediction is below the twist marginal's, since nothing
+  # observed the velocity over the gap.
   predict_covariance_from_residuals: ${MOLA_NAVSTATE_PREDICT_COV_FROM_RESIDUALS|true}
   predict_residual_time_const: ${MOLA_NAVSTATE_PREDICT_RESIDUAL_TAU|10.0}
 
@@ -358,6 +367,11 @@ params:
     standstill_window: 1.0  # [s]
     # [s] how long readings wait for odometry hints: hint period plus odometry latency
     max_hint_latency: 1.0
+  # Offer the IMU biases estimated by preintegration (below) to other modules
+  # (mola::ImuBiasSource), as measured once the given time [s] has passed since
+  # its first solved bias state:
+  imu_bias_from_preintegration: ${MOLA_NAVSTATE_SHARE_PREINT_BIASES|true}
+  imu_bias_from_preintegration_min_time: ${MOLA_NAVSTATE_SHARE_PREINT_BIASES_MIN_TIME|5.0}
 
   # IMU preintegration between consecutive keyframes (gtsam::ImuFactor on the raw
   # readings), with gyroscope and accelerometer biases as states. Gravity is along -z
@@ -535,6 +549,14 @@ params:
   # gyro_only), 2 cm otherwise (e.g. LiDAR odometry without IMU).
   relative_pose_increment_sigma_lin: ${MOLA_REL_POSE_INCR_SIGMA_LIN|0}  # [m]
   relative_pose_increment_sigma_ang: ${MOLA_REL_POSE_INCR_SIGMA_ANG|1e-5}  # [rad]
+
+  # If > 0: angular sigma of one increment about the two horizontal axes (roll
+  # and pitch, which gravity also observes), while sigma_ang above is kept for
+  # rotations about the vertical (yaw). The vertical is taken from the
+  # smoother's own attitude estimate when each factor is created; until its
+  # first solver update, sigma_ang applies to the three axes.
+  # 0 = disabled: sigma_ang applies to the three axes.
+  relative_pose_increment_sigma_tilt: ${MOLA_REL_POSE_INCR_SIGMA_TILT|0}  # [rad]
 
   # Growth of the per-increment uncertainty with the size of the increment,
   # as a random walk: variance = sigma_lin^2 + k^2 * distance (and likewise

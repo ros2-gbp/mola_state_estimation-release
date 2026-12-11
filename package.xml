@@ -5,7 +5,7 @@
 -->
 <package format="3">
   <name>mola_state_estimation_smoother</name>
-  <version>3.5.0</version>
+  <version>3.6.0</version>
   <description>SE(3) pose and twist path data fusion estimator</description>
 
   <maintainer email="joseluisblancoc@gmail.com">Jose-Luis Blanco-Claraco</maintainer>
@@ -23,8 +23,8 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>mola_common</depend>
-  <depend>mola_kernel</depend>
-  <depend>mola_imu_preintegration</depend>
+  <depend version_gte="3.2.0">mola_kernel</depend> <!-- NavStateFilter::transform_frame() -->
+  <depend version_gte="3.0.1">mola_imu_preintegration</depend> <!-- ImuAverager -->
   <depend>mola_gtsam_factors</depend>
 
   <depend>mrpt_obs</depend>

@@ -28,7 +28,9 @@
 #include <mrpt/poses/CPose3D.h>
 #include <mrpt/poses/CPose3DPDFGaussian.h>
 #include <mrpt/poses/Lie/SE.h>
+#include <mrpt/system/datetime.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
@@ -163,6 +165,17 @@ inline std::optional<Eigen::Matrix3d> gyro_rotation_for_prediction(
     return R;
 }
 
+/** The longest |dt| [s] a prediction may extrapolate from its anchor:
+ *  max_time_to_use_velocity_model, or imu_propagation_max_time if larger when
+ *  the gyroscope readings cover the interval (gyroCovers: the rotation from
+ *  gyro_rotation_for_prediction() over it, which the prediction then uses). */
+inline double prediction_max_time(const Parameters& params, bool gyroCovers)
+{
+    return gyroCovers
+               ? std::max(params.max_time_to_use_velocity_model, params.imu_propagation_max_time)
+               : params.max_time_to_use_velocity_model;
+}
+
 /// Prediction errors an odometry source must have accumulated before they set
 /// the covariance of predictions in its frame.
 constexpr size_t MIN_PREDICTION_RESIDUALS = 10;
@@ -186,6 +199,30 @@ inline mrpt::math::CMatrixDouble66 twist_cov_from_residuals(const std::array<dou
     for (int i = 0; i < 6; i++)
     {
         cov(i, i) = varRate[static_cast<size_t>(i)];
+    }
+    return cov;
+}
+
+/** Twist covariance of a frame-local prediction from the source's prediction
+ *  errors (see twist_cov_from_residuals()). Past errors understate it while the
+ *  sliding window holds a gap in every input longer than
+ *  max_time_to_use_velocity_model, since no data observed the velocity over the
+ *  gap: until the gap leaves the window, each twist variance is raised to the
+ *  graph's own marginal one for the anchor. */
+inline mrpt::math::CMatrixDouble66 prediction_twist_cov_from_residuals(
+    const Parameters& p, const std::array<double, 6>& varRate,
+    const mrpt::math::CMatrixDouble66&            anchorTwistCov,
+    const std::optional<mrpt::Clock::time_point>& lastInputGapEnd,
+    const mrpt::Clock::time_point&                anchorStamp)
+{
+    auto cov = twist_cov_from_residuals(varRate);
+    if (lastInputGapEnd.has_value() &&
+        mrpt::system::timeDifference(*lastInputGapEnd, anchorStamp) <= p.sliding_window_length)
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            cov(i, i) = std::max(cov(i, i), anchorTwistCov(i, i));
+        }
     }
     return cov;
 }

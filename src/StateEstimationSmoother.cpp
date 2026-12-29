@@ -137,6 +137,10 @@ constexpr double ENU2MAP_WEAK_SIGMA          = 1e4;
 constexpr double INIT_ODOM_FRAME_POSE_SIGMA  = 1e3;
 constexpr double FIRST_POSE_WEAK_PRIOR_SIGMA = 1e6;
 constexpr double GAUGE_ANCHOR_SIGMA          = 1e-3;
+/// Prior sigma [m] of a GNSS bias already in a kept geo-reference (only bounds it)
+constexpr double GNSS_BIAS_KEPT_PRIOR_SIGMA = 1e3;
+/// iSAM2 updates, at least, in the solve that replaces the azimuth anchor of T_enu_to_map
+constexpr unsigned int MIN_UPDATE_STEPS_NEW_AZIMUTH = 3;
 // T_enu_to_map angles with a larger sigma [rad] are unobserved (only their weak prior):
 constexpr double UNOBSERVED_ENU2MAP_ANGLE_SIGMA = 1.0;
 
@@ -164,6 +168,10 @@ constexpr double MAX_BIAS_PRIOR_TO_LINK_SIGMA_RATIO = 1000.0;
 // it is not enough.
 constexpr double GNSS_RESIDUAL_CHAIN_MAX_GAP         = 5.0;
 constexpr size_t GNSS_RESIDUAL_CHAIN_MIN_OUT_OF_GATE = 3;
+
+// After a gap in the IMU, the velocity is known again once its sigma is below this [m/s]
+// (see Parameters::gnss_max_hold_after_imu_gap):
+constexpr double KNOWN_VELOCITY_MAX_SIGMA = 0.5;
 
 // GNSS receiver bias chains (Parameters::gnss_bias_sigma_xy): symbol characters of
 // their variables, one per receiver.
@@ -521,10 +529,25 @@ struct StateEstimationSmoother::GtsamImpl
     bool mapPositionObservedSolved = false;
 
     /// Pins the azimuth of T_enu_to_map while no IMU attitude or GNSS observes it
-    std::optional<GaugeAnchor>   enuYawAnchor;
-    std::optional<gtsam::Point2> firstGnssEnuXY;
-    /// Where the vehicle had the GNSS antenna in {map} at that first fix
-    std::optional<gtsam::Point2> firstGnssMapXY;
+    std::optional<GaugeAnchor> enuYawAnchor;
+    /// Start of the GNSS baseline that measures that azimuth, per receiver (sensor
+    /// label): the fix in {enu}, the antenna in {map} then, the horizontal sigma
+    /// of the fix [m] and its time [s].
+    struct AzimuthBaselineStart
+    {
+        gtsam::Point2 enuXY;
+        gtsam::Point2 mapXY;
+        double        sigma = 0;
+        double        stamp = 0;
+    };
+    std::map<std::string, AzimuthBaselineStart> azimuthBaselineStarts;
+    /// The azimuth prior that replaced enuYawAnchor is pending its first solve
+    bool newAzimuthPrior = false;
+    /// Receivers whose bias, before a reset_motion() that kept the geo-reference,
+    /// is already in its marginal: their restarted chains get no horizontal prior.
+    std::set<std::string> gnssBiasInKeptGeoref;
+    /// Those of them whose chain has started again since
+    std::set<std::string> gnssBiasRestartedInKeptGeoref;
 
     /** Once {map} is observed only in part, pins what nothing observes yet of
      *  the odometry frame `odomFrameAnchorKey`: its orientation if {map} is
@@ -649,6 +672,10 @@ struct StateEstimationSmoother::GtsamImpl
     std::string                                   rawImuLabel;  //!< the IMU in use
     std::optional<std::regex>                     rawImuLabelRe;
     gtsam_shared_ptr<gtsam::PreintegrationParams> pimParams;
+    /// Stamp [s] of the first reading after the latest gap in `rawImu`, if there were
+    /// poses or odometry before it, until the velocity is known again (see
+    /// velocity_unknown_after_gap_locked())
+    std::optional<double> rawImuGapEnd;
     /// Gyroscope-only preintegration (imu_preintegration.gyro_only)
     gtsam_shared_ptr<gtsam::PreintegratedRotationParams> ahrsParams;
     gtsam::Rot3                                          rawImuRotation;  //!< sensor -> vehicle
@@ -800,6 +827,15 @@ void StateEstimationSmoother::initialize(const mrpt::containers::yaml& cfg)
                 "Invalid gnss_bias_labels_re '%s': %s", params_.gnss_bias_labels_re.c_str(),
                 e.what());
         }
+        if (params_.estimate_geo_reference && !params_.gnss_bias_labels_re.empty() &&
+            params_.convergence_max_position_sigma <= params_.gnss_bias_sigma_xy)
+        {
+            MRPT_LOG_WARN_FMT(
+                "convergence_max_position_sigma (%.2f m) <= gnss_bias_sigma_xy (%.2f m): with "
+                "only receivers with a bias state, the estimated geo-reference keeps a position "
+                "sigma of about the bias sigma and never converges.",
+                params_.convergence_max_position_sigma, params_.gnss_bias_sigma_xy);
+        }
     }
 
     if (params_.imu_preintegration.enabled || params_.imu_propagation)
@@ -905,12 +941,8 @@ void StateEstimationSmoother::reinitialize_gtsam_locked()
     isam2Params.relinearizeSkip = 1;
     // isam2Params.optimizationParams    = gtsam::ISAM2DoglegParams();
 
-#if GTSAM_USES_BOOST
     state_.gtsam->smoother.emplace(
         params_.sliding_window_length, isam2Params, params_.isam2_newest_keys_last);
-#else
-    state_.gtsam->smoother.emplace(params_.sliding_window_length, isam2Params);
-#endif
     state_.gtsam->odomFrameCovPending.clear();
 
     // Initialize georeference-related gtsam variables:
@@ -1130,6 +1162,19 @@ void StateEstimationSmoother::spinOnce()
     lu.timestamp       = *tNowOpt;
     lu.pose            = nv->pose.getPoseMean().asTPose();
     lu.cov             = nv->pose.cov_inv.inverse();
+#if defined(MOLA_KERNEL_LOCALIZATION_UPDATE_HAS_ENU_POSITION_COV)
+    {
+        // That of the latest keyframe, if not older than a few seconds (e.g. stalled
+        // input data, while the pose covariance grows):
+        constexpr double            MAX_ENU_POS_COV_AGE = 3.0;  // [s]
+        std::lock_guard<std::mutex> lck(lastGeorefConvergenceMutex_);
+        if (lastVehicleEnuPosCovStamp_ &&
+            key_stamp_seconds(*tNowOpt) - *lastVehicleEnuPosCovStamp_ < MAX_ENU_POS_COV_AGE)
+        {
+            lu.enu_position_cov = lastVehicleEnuPosCov_;
+        }
+    }
+#endif
 
     MRPT_LOG_DEBUG_FMT(
         "[spinOnce] Publishing timely pose estimate: t=%f pose=%s", mrpt::Clock::toDouble(*tNowOpt),
@@ -1452,6 +1497,16 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
                     keptGeoReference->frames[name] = tail->first + (-tail->second);
                 }
             }
+            // Receivers whose bias prior that marginal holds: those solved at least
+            // once, and those kept by an earlier reset.
+            keptGeoReference->gnssBiasLabels = state_.gtsam->gnssBiasInKeptGeoref;
+            for (const auto& chain : state_.gtsam->gnssBiasChains)
+            {
+                if (chain.estimate)
+                {
+                    keptGeoReference->gnssBiasLabels.insert(chain.label);
+                }
+            }
         }
     }
 
@@ -1502,6 +1557,8 @@ void StateEstimationSmoother::reset_locked(bool keepFrames)
     {
         std::lock_guard<std::mutex> lck(lastGeorefConvergenceMutex_);
         lastGeorefConvergence_.reset();
+        lastVehicleEnuPosCov_.reset();
+        lastVehicleEnuPosCovStamp_.reset();
     }
 #if defined(MOLA_SMOOTHER_HAS_IMU_BIAS_SOURCE)
     {
@@ -1902,7 +1959,16 @@ void StateEstimationSmoother::add_to_gyro_history(const mrpt::obs::CObservationI
     const Eigen::Vector3d wSensor(
         imu.get(mrpt::obs::IMU_WX), imu.get(mrpt::obs::IMU_WY), imu.get(mrpt::obs::IMU_WZ));
     const Eigen::Matrix3d R_bs = imu.sensorPose.getRotationMatrix().asEigen();
-    gyroHistory_->add(imu.sensorLabel, mrpt::Clock::toDouble(imu.timestamp), R_bs * wSensor);
+
+    std::optional<Eigen::Vector3d> f;
+    if (params_.accelerometer_propagation && imu.has(mrpt::obs::IMU_X_ACC) &&
+        imu.has(mrpt::obs::IMU_Y_ACC) && imu.has(mrpt::obs::IMU_Z_ACC))
+    {
+        f = R_bs * Eigen::Vector3d(
+                       imu.get(mrpt::obs::IMU_X_ACC), imu.get(mrpt::obs::IMU_Y_ACC),
+                       imu.get(mrpt::obs::IMU_Z_ACC));
+    }
+    gyroHistory_->add(imu.sensorLabel, mrpt::Clock::toDouble(imu.timestamp), R_bs * wSensor, f);
 }
 
 void StateEstimationSmoother::update_gyro_history_bias_locked()
@@ -1924,6 +1990,46 @@ void StateEstimationSmoother::update_gyro_history_bias_locked()
         return;
     }
     gyroHistory_->set_bias(g.rawImuRotation.rotate(g.lastBias.gyroscope()));
+    if (g.pimParams && !params_.imu_preintegration.gyro_only)
+    {
+        gyroHistory_->set_accelerometer(
+            g.rawImuRotation.rotate(g.lastBias.accelerometer()),
+            g.pimParams->body_P_sensor->translation(), accScale_);
+    }
+}
+
+std::optional<MotionState> StateEstimationSmoother::motion_for_prediction_locked(
+    const mrpt::Clock::time_point& stamp) const
+{
+    if (!params_.accelerometer_propagation || params_.enforce_planar_motion ||
+        params_.kinematic_model != KinematicModel::ConstantVelocity ||
+        !state_.last_solved_T_enu_to_map)
+    {
+        return std::nullopt;
+    }
+    const auto& kfs  = state_.stamp2frame_index.getDirectMap();
+    auto        best = kfs.lower_bound(stamp);
+    if (best == kfs.end() ||
+        (best != kfs.begin() && stamp - std::prev(best)->first < best->first - stamp))
+    {
+        if (best == kfs.begin())
+        {
+            return std::nullopt;  // no keyframes
+        }
+        --best;
+    }
+    const auto it = state_.last_estimated_states.find(best->second);
+    if (it == state_.last_estimated_states.end())
+    {
+        return std::nullopt;
+    }
+    const auto& tw = it->second.twist;
+    MotionState m;
+    m.t = mrpt::Clock::toDouble(best->first);
+    m.R_enu_vehicle =
+        (*state_.last_solved_T_enu_to_map + it->second.pose).getRotationMatrix().asEigen();
+    m.velocity = {tw.vx, tw.vy, tw.vz};
+    return m;
 }
 
 void StateEstimationSmoother::fuse_imu_locked(const mrpt::obs::CObservationIMU& rawImu)
@@ -2337,6 +2443,20 @@ std::optional<uint64_t> StateEstimationSmoother::gnss_bias_variable_locked(
         }
         g.newFactors.push_back(gm.link(*prevKey, key, dt));
     }
+    else if (
+        g.gnssBiasInKeptGeoref.count(label) > 0 &&
+        g.gnssBiasRestartedInKeptGeoref.insert(label).second)
+    {
+        // First variable after a reset that kept the geo-reference, whose marginal
+        // already holds this prior (see check_kept_geo_reference_locked()): only a
+        // loose bound, and an axis held at zero stays so.
+        const auto&    s = gm.stationary_sigmas();
+        gtsam::Vector3 sigmas;
+        sigmas << GNSS_BIAS_KEPT_PRIOR_SIGMA, GNSS_BIAS_KEPT_PRIOR_SIGMA,
+            s.z() > 0 ? GNSS_BIAS_KEPT_PRIOR_SIGMA : mola::factors::GaussMarkovPoint3::HELD_SIGMA;
+        g.newFactors.addPrior(
+            key, gtsam::Point3(0, 0, 0), gtsam::noiseModel::Diagonal::Sigmas(sigmas));
+    }
     else
     {
         g.newFactors.addPrior(key, gtsam::Point3(0, 0, 0), gm.prior_noise());
@@ -2374,6 +2494,93 @@ void StateEstimationSmoother::fuse_gnss_locked(const mrpt::obs::CObservationGPS&
         return;
     }
     note_input_locked(gps.timestamp);
+
+    // All fixes go through the queue, so they are fused in order:
+    state_.heldGnss.push_back(gps);
+    fuse_held_gnss_locked();
+    if (!state_.heldGnss.empty())
+    {
+        gnssGateStats_.held++;
+        MRPT_LOG_DEBUG_FMT(
+            "[fuse_gnss]: t=%f held until the velocity is known after a gap in the IMU",
+            mrpt::Clock::toDouble(gps.timestamp));
+    }
+}
+
+void StateEstimationSmoother::fuse_held_gnss_locked()
+{
+    auto& held = state_.heldGnss;
+    while (!held.empty() && !must_hold_gnss_locked(held.front().timestamp))
+    {
+        const auto gps = std::move(held.front());
+        held.pop_front();
+        fuse_gnss_now_locked(gps);
+    }
+}
+
+bool StateEstimationSmoother::must_hold_gnss_locked(const mrpt::Clock::time_point& fixStamp)
+{
+    if (!velocity_unknown_after_gap_locked())
+    {
+        return false;
+    }
+    // In data time. Whatever happens to the other sensors, no fix waits forever:
+    const double maxHold =
+        std::min(params_.gnss_max_hold_after_imu_gap, 0.5 * params_.sliding_window_length);
+    const double since = std::min(*state_.gtsam->rawImuGapEnd, key_stamp_seconds(fixStamp));
+    return key_stamp_seconds(*state_.newest_input_stamp) - since < maxHold;
+}
+
+bool StateEstimationSmoother::velocity_unknown_after_gap_locked()
+{
+    auto& g = *state_.gtsam;
+    if (!g.rawImuGapEnd)
+    {
+        return false;
+    }
+    // That of the newest solved keyframe, if it is after the gap already:
+    const auto kf = newest_solved_keyframe_locked();
+    if (kf && key_stamp_seconds(state_.stamp2frame_index.inverse(*kf)) >= *g.rawImuGapEnd)
+    {
+        const auto var = max_linear_variance_locked(V(*kf));
+        if (var && *var < mrpt::square(KNOWN_VELOCITY_MAX_SIGMA))
+        {
+            g.rawImuGapEnd.reset();
+        }
+    }
+    return g.rawImuGapEnd.has_value();
+}
+
+std::optional<StateEstimationSmoother::frame_index_t>
+    StateEstimationSmoother::newest_solved_keyframe_locked() const
+{
+    const auto& kfs = state_.stamp2frame_index.getDirectMap();
+    for (auto it = kfs.rbegin(); it != kfs.rend(); ++it)
+    {
+        if (!state_.gtsam->newValues.exists(T(it->second)))
+        {
+            return it->second;
+        }
+    }
+    return {};
+}
+
+std::optional<double> StateEstimationSmoother::max_linear_variance_locked(const uint64_t key) const
+{
+    try
+    {
+        const gtsam::Vector var = state_.gtsam->smoother->marginalCovariance(key).diagonal();
+        return var.tail<3>().maxCoeff();
+    }
+    catch (const std::exception& e)
+    {
+        MRPT_LOG_THROTTLE_DEBUG_FMT(5.0, "max_linear_variance_locked: %s", e.what());
+        return {};
+    }
+}
+
+void StateEstimationSmoother::fuse_gnss_now_locked(const mrpt::obs::CObservationGPS& gps)
+{
     const auto& gga = gps.getMsgByClass<mrpt::obs::gnss::Message_NMEA_GGA>();
 
     if (!gga.fields.fix_quality)
@@ -2495,21 +2702,45 @@ void StateEstimationSmoother::fuse_gnss_locked(const mrpt::obs::CObservationGPS&
             return;  // no solved vehicle pose near the fix time yet
         }
 
+        // Both ends of the baseline come from the same receiver: with several, their
+        // offsets (e.g. low-cost vs. RTK) would bend it.
         const gtsam::Point2 xy(ENU_point.x, ENU_point.y);
-        auto&               g = *state_.gtsam;
-        if (!g.firstGnssEnuXY)
+        const double        t       = mrpt::Clock::toDouble(gps.timestamp);
+        auto&               g       = *state_.gtsam;
+        const auto          itStart = g.azimuthBaselineStarts.find(gps.sensorLabel);
+        const GtsamImpl::AzimuthBaselineStart here{xy, *antennaMapXY, sigmaXY, t};
+        if (itStart == g.azimuthBaselineStarts.end())
         {
-            g.firstGnssEnuXY = xy;
-            g.firstGnssMapXY = antennaMapXY;
+            g.azimuthBaselineStarts.emplace(gps.sensorLabel, here);
             return;
         }
-        const auto   enuBaseline  = xy - *g.firstGnssEnuXY;
-        const auto   mapBaseline  = *antennaMapXY - *g.firstGnssMapXY;
+        const auto&  start        = itStart->second;
+        const auto   enuBaseline  = xy - start.enuXY;
+        const auto   mapBaseline  = *antennaMapXY - start.mapXY;
         const double baselineNorm = enuBaseline.norm();
-        const double minBaseline =
-            std::sqrt(2.0) * sigmaXY / mrpt::DEG2RAD(params_.convergence_max_orientation_sigma_deg);
+
+        // Sigma of the baseline per axis: both fixes, plus how much the receiver bias
+        // may change between them (with a bias state, sigmaXY is its white part only).
+        double baselineVar = mrpt::square(start.sigma) + mrpt::square(sigmaXY);
+        if (gnss_bias_chain_locked(gps.sensorLabel))
+        {
+            const double phi =
+                std::exp(-std::abs(t - start.stamp) / params_.gnss_bias_time_constant);
+            baselineVar += 2.0 * (1.0 - phi) * mrpt::square(params_.gnss_bias_sigma_xy);
+        }
+        const double baselineSigma = std::sqrt(baselineVar);
+        const double maxYawSigma   = mrpt::DEG2RAD(params_.convergence_max_orientation_sigma_deg);
+        const double minBaseline   = baselineSigma / maxYawSigma;
         if (baselineNorm < minBaseline)
         {
+            // Start again from a more precise fix, if the baseline it needs is shorter
+            // than what is left from the current start (both without the bias change).
+            const double fromHere  = std::sqrt(2.0) * sigmaXY / maxYawSigma;
+            const double fromStart = std::hypot(start.sigma, sigmaXY) / maxYawSigma - baselineNorm;
+            if (fromHere < fromStart)
+            {
+                itStart->second = here;
+            }
             return;
         }
 
@@ -2517,18 +2748,28 @@ void StateEstimationSmoother::fuse_gnss_locked(const mrpt::obs::CObservationGPS&
         // reliable: keep the anchor and measure a new baseline from here.
         if (std::abs(mapBaseline.norm() - baselineNorm) >= 0.5 * baselineNorm)
         {
-            g.firstGnssEnuXY = xy;
-            g.firstGnssMapXY = antennaMapXY;
+            itStart->second = here;
             return;
         }
 
         g.withdraw_anchor(g.enuYawAnchor);
+        g.newAzimuthPrior = true;
         {
             const double yaw = std::atan2(enuBaseline.y(), enuBaseline.x()) -
                                std::atan2(mapBaseline.y(), mapBaseline.x());
-            // Its accuracy, from the two fixes, with margin for the odometry:
-            const double yawSigma = 2.0 * std::sqrt(2.0) * sigmaXY / baselineNorm;
+            // Its accuracy, with margin for the odometry:
+            const double yawSigma = 2.0 * baselineSigma / baselineNorm;
 
+            // On the rotation only: the position follows from this same fix, fused
+            // below, so a prior from it would count it twice (and ignore any receiver
+            // bias). Its translation, the one this fix gives with that azimuth, has a
+            // negligible weight, which still guides the first iterations when a
+            // redescending GNSS kernel all but drops the residuals at the pinned
+            // azimuth. Roll/pitch, not observed yet (gravity is not fused while the
+            // azimuth is pinned), are held loosely at their current values. The prior
+            // does not move the linearization point: the iterations of the solve that
+            // takes it do (at least MIN_UPDATE_STEPS_NEW_AZIMUTH, see solve_locked()),
+            // from the pinned azimuth to this one, up to 180 deg away.
             const auto  current = estimated_T_enu_to_map_locked();
             const auto& cur     = current ? current->mean : mrpt::poses::CPose3D();
             const auto  rot = mrpt::poses::CPose3D::FromYawPitchRoll(yaw, cur.pitch(), cur.roll());
@@ -2538,14 +2779,10 @@ void StateEstimationSmoother::fuse_gnss_locked(const mrpt::obs::CObservationGPS&
                        ENU_point.x - rotated.x, ENU_point.y - rotated.y, cur.z(), yaw, cur.pitch(),
                        cur.roll());
 
-            // Its horizontal position follows from the same fix, and roll/pitch are
-            // held loosely until gravity observes them (not fused while pinned): tied
-            // loosely, so the solver starts near them instead of from the pinned values.
             // Pose3 tangent: rotation (x, y, z), then translation:
-            constexpr double TILT_SIGMA     = 0.2;  // [rad]
-            constexpr double POSITION_SIGMA = 1.0;  // [m]
+            constexpr double TILT_SIGMA = 0.2;  // [rad]
             gtsam::Vector6   sigmas;
-            sigmas << TILT_SIGMA, TILT_SIGMA, yawSigma, POSITION_SIGMA, POSITION_SIGMA,
+            sigmas << TILT_SIGMA, TILT_SIGMA, yawSigma, ENU2MAP_WEAK_SIGMA, ENU2MAP_WEAK_SIGMA,
                 ENU2MAP_WEAK_SIGMA;
             g.newFactors.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(
                 symbol_T_enu_to_map, mrpt::gtsam_wrappers::toPose3(mean),
@@ -3281,6 +3518,10 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
         {
             return {};
         }
+        const auto imuTranslation = imu_translation_for_prediction(
+            params_, gyroR ? gyroHistory_.get() : nullptr,
+            motion_for_prediction_locked(rawAnchor.stamp), mrpt::Clock::toDouble(rawAnchor.stamp),
+            mrpt::Clock::toDouble(timestamp));
 
         // The anchor is the front end's own near-exact pose in {odom_i}, so
         // prediction uncertainty is dominated by the one-step extrapolation, not
@@ -3296,12 +3537,14 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
                 prediction_twist_cov_from_residuals(
                     params_, itRes->second.varRate, anchorTwistCov, state_.last_input_gap_end,
                     rawAnchor.stamp),
-                dtPred, false /* no random walk: in the residuals already */, gyroR);
+                dtPred, false /* no random walk: in the residuals already */, gyroR,
+                imuTranslation);
         }
         else
         {
             rawPdf = extrapolate_pose_pdf(
-                params_, rawAnchor.pose, ret.twist, anchorTwistCov, dtPred, true, gyroR);
+                params_, rawAnchor.pose, ret.twist, anchorTwistCov, dtPred, true, gyroR,
+                imuTranslation);
         }
         if (prediction_split_dump_enabled())
         {
@@ -3321,7 +3564,7 @@ std::optional<NavState> StateEstimationSmoother::estimated_navstate(
                                     params_, varRate, anchorTwistCov, state_.last_input_gap_end,
                                     rawAnchor.stamp)
                               : anchorTwistCov,
-                fromResiduals, resCount, varRate, dtPred, gyroR, rawPdf.cov);
+                fromResiduals, resCount, varRate, dtPred, gyroR, imuTranslation, rawPdf.cov);
         }
         apply_pose_sigma_floor(params_, rawPdf);
         ret.pose.copyFrom(rawPdf);
@@ -4328,7 +4571,15 @@ void StateEstimationSmoother::process_pending_gtsam_updates_locked()
     // synchronous mode, spinOnce(), the backend thread) must never see it.
     try
     {
-        solve_locked();
+        // Each solve may tell the velocity that the GNSS fixes on hold wait for:
+        size_t onHold = 0;
+        do
+        {
+            solve_locked();
+            onHold = state_.heldGnss.size();
+            fuse_held_gnss_locked();
+        } while (state_.heldGnss.size() < onHold);
+
         if (state_.solving_T_enu_to_map)
         {
             state_.last_solved_T_enu_to_map = state_.solving_T_enu_to_map;
@@ -4473,10 +4724,20 @@ void StateEstimationSmoother::solve_locked()
     }
     state_.gtsam->pendingKinematic.clear();
 
+    // The solve that takes the new azimuth prior of T_enu_to_map (see fuse_gnss_locked())
+    // takes it from the pinned azimuth to the measured one: a few iterations, whatever the
+    // configuration.
+    unsigned int updateSteps = params_.additional_isam2_update_steps;
+
     // Update the smoother with pending factors/values (on failure, the caller resets it):
     if (!state_.gtsam->newFactors.empty() || !state_.gtsam->newValues.empty() ||
         !state_.gtsam->newKeyStamps.empty() || !state_.gtsam->factorsToRemove.empty())
     {
+        if (state_.gtsam->newAzimuthPrior)
+        {
+            updateSteps                   = std::max(updateSteps, MIN_UPDATE_STEPS_NEW_AZIMUTH);
+            state_.gtsam->newAzimuthPrior = false;
+        }
         const auto tleUpd = mola::ProfilerEntry(profiler_, "process_pending.iSAM2.update");
         smoother.update(
             state_.gtsam->newFactors, state_.gtsam->newValues, state_.gtsam->newKeyStamps,
@@ -4500,10 +4761,10 @@ void StateEstimationSmoother::solve_locked()
     }
 
     // Optional: Perform extra internal iterations for better accuracy
-    if (params_.additional_isam2_update_steps > 1)
+    if (updateSteps > 1)
     {
         const auto tleExtra = mola::ProfilerEntry(profiler_, "process_pending.iSAM2.extra_updates");
-        for (unsigned int i = 1; i < params_.additional_isam2_update_steps; ++i)
+        for (unsigned int i = 1; i < updateSteps; ++i)
         {
             smoother.update();
         }
@@ -4788,6 +5049,21 @@ void StateEstimationSmoother::solve_locked()
         }
     }
 
+    // Joint {enu} marginal of the latest keyframe (vehicle_enu_sigmas_locked()), computed
+    // at most once per solve for its users below:
+    std::optional<frame_index_t>             jointKf;
+    std::optional<std::pair<double, double>> jointSigmas;
+    mrpt::math::CMatrixDouble33              jointPosCov;
+    const auto jointEnuAt = [&](frame_index_t kf) -> std::optional<std::pair<double, double>>
+    {
+        if (!jointKf || *jointKf != kf)
+        {
+            jointKf     = kf;
+            jointSigmas = vehicle_enu_sigmas_locked(optValues, kf, &jointPosCov);
+        }
+        return jointSigmas;
+    };
+
     // Retrieve latest enu_to_map for geo-referencing:
     if (params_.estimate_geo_reference)
     {
@@ -4853,7 +5129,7 @@ void StateEstimationSmoother::solve_locked()
             double convOri = std::max(max_ori_sigma_deg, em_max_ori_sigma_deg);
             if (params_.georef_convergence_in_enu)
             {
-                if (const auto s = vehicle_enu_sigmas_locked(optValues, latestFrameIdx); s)
+                if (const auto s = jointEnuAt(latestFrameIdx); s)
                 {
                     convPos = s->first;
                     convOri = s->second;
@@ -4880,8 +5156,10 @@ void StateEstimationSmoother::solve_locked()
             const bool azimuthPinned = static_cast<bool>(state_.gtsam->enuYawAnchor);
             const bool keepTracking =
                 params_.georef_track_after_convergence && state_.geo_reference.has_value();
-            if ((converged || keepTracking) && state_.tentative_geo_coord_reference.has_value() &&
-                !azimuthPinned)
+            const bool georefUpdated = (converged || keepTracking) &&
+                                       state_.tentative_geo_coord_reference.has_value() &&
+                                       !azimuthPinned;
+            if (georefUpdated)
             {
                 state_.geo_reference.emplace();
                 state_.geo_reference->geo_coord    = state_.tentative_geo_coord_reference.value();
@@ -4889,10 +5167,48 @@ void StateEstimationSmoother::solve_locked()
                 state_.estimated_georef_published  = false;  // so it's re-published
             }
 
+            // Vehicle position covariance in {enu} for the geo outputs (joint marginal),
+            // at most once per second of data, only while it goes with the published
+            // geo-reference (updated in this solve); else none, so consumers compose
+            // the marginals of the geo-reference they have:
+            std::optional<mrpt::math::CMatrixDouble33> enuPosCov;
+            bool                                       dropEnuPosCov = !georefUpdated;
+            const double latestStamp = key_stamp_seconds(latestIt->first);
+            if (georefUpdated)
+            {
+                bool refresh = false;
+                {
+                    std::lock_guard<std::mutex> lck(lastGeorefConvergenceMutex_);
+                    refresh = !lastVehicleEnuPosCovStamp_ ||
+                              std::abs(latestStamp - *lastVehicleEnuPosCovStamp_) >= 1.0;
+                }
+                if (refresh)
+                {
+                    if (jointEnuAt(latestFrameIdx))
+                    {
+                        enuPosCov = jointPosCov;
+                    }
+                    else
+                    {
+                        dropEnuPosCov = true;
+                    }
+                }
+            }
+
             {
                 std::lock_guard<std::mutex> lck(lastGeorefConvergenceMutex_);
                 lastGeorefConvergence_ = GeorefConvergence{
                     convPos, convOri, azimuthPinned, state_.geo_reference.has_value()};
+                if (enuPosCov)
+                {
+                    lastVehicleEnuPosCov_      = enuPosCov;
+                    lastVehicleEnuPosCovStamp_ = latestStamp;
+                }
+                else if (dropEnuPosCov)
+                {
+                    lastVehicleEnuPosCov_.reset();
+                    lastVehicleEnuPosCovStamp_.reset();
+                }
             }
         }
     }
@@ -4909,10 +5225,10 @@ void StateEstimationSmoother::solve_locked()
         if ((!gg.solvedEnuPosSigmaStamp || t - *gg.solvedEnuPosSigmaStamp >= 1.0) &&
             optValues.exists(T(latestIdx)) && optValues.exists(symbol_T_enu_to_map))
         {
-            std::array<double, 3> var{};
-            if (vehicle_enu_sigmas_locked(optValues, latestIdx, &var))
+            if (jointEnuAt(latestIdx))
             {
-                gg.solvedEnuPosVar        = var;
+                const auto& cov           = jointPosCov;
+                gg.solvedEnuPosVar        = std::array<double, 3>{cov(0, 0), cov(1, 1), cov(2, 2)};
                 gg.solvedEnuPosSigmaStamp = t;
             }
         }
@@ -5625,8 +5941,7 @@ void StateEstimationSmoother::check_kept_geo_reference_locked()
             mismatch.c_str());
         state_.geo_reference.reset();
         state_.tentative_geo_coord_reference.reset();
-        g.firstGnssEnuXY.reset();
-        g.firstGnssMapXY.reset();
+        g.azimuthBaselineStarts.clear();
         return;
     }
 
@@ -5639,6 +5954,10 @@ void StateEstimationSmoother::check_kept_geo_reference_locked()
     mola::gtsam_compat::to_gtsam_se3_cov6(kept.georef.T_enu_to_map, mean, cov);
     g.newFactors.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(
         symbol_T_enu_to_map, mean, gtsam::noiseModel::Gaussian::Covariance(cov));
+    // That marginal holds the zero-mean prior of the GNSS biases too (it is what
+    // bounds its translation with only biased receivers), so their chains start
+    // again without it, instead of counting it once more on each reset:
+    g.gnssBiasInKeptGeoref = kept.gnssBiasLabels;
     // It is the estimate until the next solve has that prior:
     state_.last_estimated_frames[REFERENCE_FRAME_ID] = kept.georef.T_enu_to_map;
 
@@ -5674,7 +5993,7 @@ size_t StateEstimationSmoother::num_imu_bias_chains() const
 }
 
 std::optional<std::pair<double, double>> StateEstimationSmoother::vehicle_enu_sigmas_locked(
-    const gtsam::Values& values, frame_index_t kf, std::array<double, 3>* posVarEnu) const
+    const gtsam::Values& values, frame_index_t kf, mrpt::math::CMatrixDouble33* posCovEnu) const
 {
     try
     {
@@ -5702,9 +6021,9 @@ std::optional<std::pair<double, double>> StateEstimationSmoother::vehicle_enu_si
             return {};
         }
         const double pos = std::sqrt(Cpos.diagonal().maxCoeff());
-        if (posVarEnu != nullptr)
+        if (posCovEnu != nullptr)
         {
-            *posVarEnu = {Cpos(0, 0), Cpos(1, 1), Cpos(2, 2)};
+            *posCovEnu = mrpt::math::CMatrixDouble33(Cpos);
         }
         // Roll and pitch that nothing observes keep a level prior: they do not count.
         const auto observedOrNot = [](double sigma)
@@ -5826,6 +6145,22 @@ void StateEstimationSmoother::buffer_raw_imu_locked(const mrpt::obs::CObservatio
     r.t   = t;
     r.acc = {imu.get(IMU_X_ACC), imu.get(IMU_Y_ACC), imu.get(IMU_Z_ACC)};
     r.gyr = {imu.get(IMU_WX), imu.get(IMU_WY), imu.get(IMU_WZ)};
+
+    // A gap that no link is integrated across, in an IMU whose readings are not always
+    // that far apart, while poses or odometry were being fused:
+    const double maxHold = params_.gnss_max_hold_after_imu_gap;
+    if (const size_t n = g.rawImu.size();
+        maxHold > 0 && !ip.gyro_only && n >= 2 && t - g.rawImu[n - 1].t > ip.max_reading_gap &&
+        g.rawImu[n - 1].t - g.rawImu[n - 2].t <= ip.max_reading_gap)
+    {
+        const double aliveSince  = g.rawImu[n - 1].t - maxHold;
+        const auto   isPoseAlive = [&](const frame_index_t kf)
+        { return key_stamp_seconds(state_.stamp2frame_index.inverse(kf)) > aliveSince; };
+        if (std::any_of(state_.pose_keyframes.begin(), state_.pose_keyframes.end(), isPoseAlive))
+        {
+            g.rawImuGapEnd = t;
+        }
+    }
     g.rawImu.push_back(r);
 
     if (accScale_ == 0)
@@ -6237,7 +6572,8 @@ std::shared_ptr<const Snapshot> StateEstimationSmoother::build_snapshot_locked()
     // Each source's own last raw pose in {odom_i}, for the frame-local path.
     for (const auto& [id, raw] : state_.last_raw_pose_by_source)
     {
-        snap->lastRawPoseBySource[id] = Snapshot::RawSourcePose{raw.stamp, raw.pose};
+        snap->lastRawPoseBySource[id] =
+            Snapshot::RawSourcePose{raw.stamp, raw.pose, motion_for_prediction_locked(raw.stamp)};
     }
     for (const auto& [id, res] : state_.prediction_residuals)
     {
@@ -6819,11 +7155,21 @@ void StateEstimationSmoother::publishEstimatedGeoreferencing()
 
     state_.estimated_georef_published = true;
 
-    MRPT_LOG_THROTTLE_INFO_STREAM(
-        5.0, "Published estimated geo-reference: "
-                 << "lat=" << state_.geo_reference->geo_coord.lat.getAsString()
-                 << ", lon=" << state_.geo_reference->geo_coord.lon.getAsString()
-                 << ", T_enu_to_map=" << state_.geo_reference->T_enu_to_map.mean.asString());
+    // At INFO level the first time; its updates (it is tracked) in debug mode:
+    std::stringstream ss;
+    ss << "Published estimated geo-reference: "
+       << "lat=" << state_.geo_reference->geo_coord.lat.getAsString()
+       << ", lon=" << state_.geo_reference->geo_coord.lon.getAsString()
+       << ", T_enu_to_map=" << state_.geo_reference->T_enu_to_map.mean.asString();
+    if (!state_.estimated_georef_logged)
+    {
+        state_.estimated_georef_logged = true;
+        MRPT_LOG_INFO(ss.str());
+    }
+    else
+    {
+        MRPT_LOG_DEBUG(ss.str());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7673,6 +8019,17 @@ bool StateEstimationSmoother::gnss_gate_locked(
         // must not be deemed more precise than its solved covariance says, or a
         // better source would be locked out.
         solvedVar = *gg.solvedEnuPosVar;
+    }
+    if (velocity_unknown_after_gap_locked())
+    {
+        // Nor more precise than after a gap that nothing bridged, or a vehicle that
+        // changed its speed meanwhile would lock out the fixes that can correct it:
+        const auto   kf  = newest_solved_keyframe_locked();
+        const double var = kf ? max_linear_variance_locked(T(*kf)).value_or(0.0) : 0.0;
+        for (auto& v : solvedVar)
+        {
+            v = std::max(v, var);
+        }
     }
     const auto r = fixEnu - predEnu;
 

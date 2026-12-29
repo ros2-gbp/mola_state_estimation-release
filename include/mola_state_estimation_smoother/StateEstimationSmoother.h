@@ -86,6 +86,7 @@ namespace mola::state_estimation_smoother
 struct Snapshot;
 class FastPredictor;
 class GyroHistory;
+struct MotionState;
 
 /** Sliding window Factor-graph data fusion for odometry, IMU, GNSS, and SE(3)
  * pose/twist estimations.
@@ -286,6 +287,7 @@ class StateEstimationSmoother : public mola::NavStateFilter,
         size_t reacquired_by_continuity = 0;  //!< of them, by gnss_gate_reacquire_max_sigma
         size_t datum_restarts           = 0;  //!< datum candidates dropped as inconsistent
         size_t bias_restarts = 0;  //!< GNSS bias chains restarted (gnss_bias_restart_sigmas)
+        size_t held          = 0;  //!< fixes that had to wait (gnss_max_hold_after_imu_gap)
     };
     [[nodiscard]] GnssGateStats gnss_gate_stats() const;
 
@@ -702,8 +704,13 @@ class StateEstimationSmoother : public mola::NavStateFilter,
         };
         GnssGate gnssGate;
 
+        /// Fixes not fused yet, oldest first: see gnss_max_hold_after_imu_gap
+        std::deque<mrpt::obs::CObservationGPS> heldGnss;
+
         /// Flag to track if we've already published the estimated geo-ref
         bool estimated_georef_published = false;
+        /// Whether that publication was already logged at INFO level
+        bool estimated_georef_logged = false;
 
         // To be built from parameters strings when changed.
         RegexCache do_process_imu_labels_re;
@@ -734,6 +741,12 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     };
     std::optional<GeorefConvergence> lastGeorefConvergence_;
     mutable std::mutex               lastGeorefConvergenceMutex_;
+
+    /// Latest vehicle position covariance in {enu} (joint marginal, estimated
+    /// geo-reference only), for LocalizationUpdate::enu_position_cov, with its
+    /// data stamp [s]. Guarded by lastGeorefConvergenceMutex_.
+    std::optional<mrpt::math::CMatrixDouble33> lastVehicleEnuPosCov_;
+    std::optional<double>                      lastVehicleEnuPosCovStamp_;
 
     /// Input stamps for Parameters::pose_max_lead_time, with their own mutex:
     /// checked in the callers' threads, before the async queue. Kept across
@@ -895,6 +908,8 @@ class StateEstimationSmoother : public mola::NavStateFilter,
         /// from its chain tail: where the vehicle pose propagated by that
         /// source's own increments must be found after the reset.
         std::map<std::string, mrpt::poses::CPose3D> frames;
+        /// Receivers with a GNSS bias state then, whose bias is in that marginal
+        std::set<std::string> gnssBiasLabels;
     };
     std::optional<KeptGeoReference> keptGeoReference_;
     bool                            params_loaded_ = false;
@@ -910,7 +925,12 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     /// Feeds gyroHistory_ (Parameters::imu_propagation). Takes no stateMutex_.
     void add_to_gyro_history(const mrpt::obs::CObservationIMU& imu);
 
-    /// The gyroscope bias of the first preintegrated IMU, to gyroHistory_.
+    /// The last solved motion at the keyframe closest to an instant, if
+    /// Parameters::accelerometer_propagation needs it.
+    [[nodiscard]] std::optional<MotionState> motion_for_prediction_locked(
+        const mrpt::Clock::time_point& stamp) const;
+
+    /// The biases of the first preintegrated IMU, to gyroHistory_.
     void update_gyro_history_bias_locked();
 
     /// Offers the preintegration biases of the newest solved keyframe as a
@@ -1042,9 +1062,22 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     std::optional<GnssBiasEstimate> predicted_gnss_bias_locked(
         const std::string& label, const mrpt::Clock::time_point& t);
     void fuse_gnss_locked(const mrpt::obs::CObservationGPS& gps);
+    /// Fuses, in order, the fixes in State::heldGnss that need not wait any longer.
+    void fuse_held_gnss_locked();
+    void fuse_gnss_now_locked(const mrpt::obs::CObservationGPS& gps);
     void fuse_twist_locked(
         const mrpt::Clock::time_point& timestamp, const mrpt::math::TTwist3D& twist,
         const mrpt::math::CMatrixDouble66& twistCov);
+    /// Whether a fix must wait, see Parameters::gnss_max_hold_after_imu_gap.
+    [[nodiscard]] bool must_hold_gnss_locked(const mrpt::Clock::time_point& fixStamp);
+    /// Whether nothing observed the velocity yet after a gap in the IMU readings that
+    /// started with a source of poses or odometry alive.
+    [[nodiscard]] bool                         velocity_unknown_after_gap_locked();
+    [[nodiscard]] std::optional<frame_index_t> newest_solved_keyframe_locked() const;
+    /// Largest solved variance among the axes of a velocity V(k), or of the position of
+    /// a pose T(k); empty if it cannot be computed.
+    [[nodiscard]] std::optional<double> max_linear_variance_locked(uint64_t key) const;
+
     [[nodiscard]] frame_index_t create_or_get_keyframe_by_timestamp_locked(
         const mrpt::Clock::time_point& t,
         const std::optional<double>& overrideCloseEnough = std::nullopt, bool pickClosest = false);
@@ -1139,10 +1172,10 @@ class StateEstimationSmoother : public mola::NavStateFilter,
     size_t num_imu_bias_chains() const;
     /// Position [m] and orientation [deg] sigmas of the vehicle pose in {enu} at
     /// keyframe `kf`, from the joint marginal of T_enu_to_map and its pose, and
-    /// optionally the position variances along E, N, U [m^2].
+    /// optionally the position covariance in E, N, U axes [m^2].
     std::optional<std::pair<double, double>> vehicle_enu_sigmas_locked(
         const gtsam::Values& values, frame_index_t kf,
-        std::array<double, 3>* posVarEnu = nullptr) const;
+        mrpt::math::CMatrixDouble33* posCovEnu = nullptr) const;
     double relative_pose_increment_sigma_lin_locked() const;
     /// Pins {map} to the first odometry frame, if nothing anchors it yet.
     void anchor_map_to_first_odom_frame_locked();

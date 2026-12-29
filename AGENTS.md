@@ -82,7 +82,7 @@ Sliding-window factor-graph smoother on GTSAM's iSAM2
 | ROS 2 launches | `ros2-launchs/ros2-state-estimator.launch.py`, `ros2-fuse-two-odometries.launch.py`, `ros2-demo-simulated-sensors.launch.py` (+ `rviz2/state_estimation_demo.rviz`) |
 | MOLA-CLI launches | `mola-cli-launchs/state_estimator_ros2.yaml`, `demo_lidar_odom_plus_wheel_odom_fusion.yaml` |
 | CLI app | `apps/mola-navstate-cli.cpp` |
-| Unit tests (56) | `tests/test-*.cpp` |
+| Unit tests (61) | `tests/test-*.cpp` |
 | Integration tests | `test/integration/test_*.py` (real time; run serially) |
 
 Structure:
@@ -188,6 +188,13 @@ Sensor inputs:
   `gnss_nearby_keyframe_stamp_tolerance`; a nonzero time offset uses
   `FactorGnssMapEnuConstVel`, which moves the antenna to the fix time with that
   keyframe's `V`/`W`.
+- After a gap in the preintegrated IMU (`max_reading_gap`) that started with poses or
+  odometry alive, nothing observes the velocity until new ones arrive
+  (`velocity_unknown_after_gap_locked()`: marginal of the newest `V(k)`). Fixes wait
+  meanwhile in `State::heldGnss`, up to `gnss_max_hold_after_imu_gap` (2 s, 0 = off), or
+  one a few ms away from a pose would set the velocity from their disagreement. If the
+  poses do not come back, the fixes are then fused with a gate as wide as the solved
+  position covariance. `test-gnss-after-imu-gap`.
 - GNSS receiver bias states (off unless `gnss_bias_sigma_xy` > 0 and a receiver matches
   `gnss_bias_labels_re`): a Gauss-Markov chain of ENU biases per receiver
   (`gnss_bias_variable_locked()`, `gnss_bias_key()`, `GaussMarkovPoint3`) observed through
@@ -286,6 +293,18 @@ Other behavior:
   both prediction paths, fed the same gyroscope rotation the prediction then uses, read
   once; the prediction-residual statistics keep 0.75 s). The
   history keeps the largest of both and `sliding_window_length`, plus 1 s.
+- Accelerometer propagation (`accelerometer_propagation`, default on, env
+  `MOLA_NAVSTATE_ACC_PROPAGATION`): later than `accelerometer_propagation_min_time`
+  (0.75 s, env `..._MIN_TIME`; 0 = always) after a source's last raw pose, the
+  translation of a frame-local prediction integrates the specific force since that pose
+  (`imu_translation_for_prediction()`, `GyroHistory::increment_between()`), from the
+  solved velocity and attitude of its keyframe (`motion_for_prediction_locked()`;
+  `Snapshot::RawSourcePose::motion` in async mode), not from the filtered twist. Bias,
+  units and lever arm from the preintegrated IMU. Twist and covariance unchanged.
+  Same coverage rules as the gyroscope; also constant velocity with a planar model
+  (`test-accelerometer-propagation`). Shocks are integrated; broken accelerometer
+  readings hold the last good one up to `GyroHistory::MAX_GAP`. With this
+  option, `imu_propagation_max_time` can be 6 s.
 - Prediction covariance in an odometry source's frame
   (`predict_covariance_from_residuals`, default on): twist covariance from the
   running mean (`predict_residual_time_const`) of that source's squared
@@ -349,8 +368,10 @@ Other behavior:
   solve with {map} anchored again checks it (`check_kept_geo_reference_locked()`):
   {map} observed directly, or defined by a kept frame whose source's increments
   over the gap leave the vehicle within 1 m and 5 deg of where the solve puts it,
-  restores T_enu_to_map as a prior (azimuth not pinned); otherwise it is dropped
-  and estimated again (new datum). `test-reset-motion-keeps-georef`.
+  restores T_enu_to_map as a prior (azimuth not pinned), and the GNSS bias chains
+  of the receivers in it restart without their zero-mean horizontal prior;
+  otherwise it is dropped and estimated again (new datum).
+  `test-reset-motion-keeps-georef`, `test-gnss-bias-state`.
 - Gauge anchors (strong priors on never-marginalized variables, withdrawn once
   observed; weak priors there break GTSAM>=4.3 Cholesky): `{map}` is pinned to
   the first odometry frame until a `{map}` pose arrives (or, with a fixed
@@ -361,7 +382,11 @@ Other behavior:
   `{enu}` (`vehicle_enu_sigmas_locked()`, joint marginal of `T_enu_to_map` and `T(k)`)
   instead of both marginals, which grow without bound when no odometry frame anchors
   `{map}` (wheel odometry only). `georef_track_after_convergence`: once converged, keep
-  updating and publishing the geo-reference even if those marginals grow. Until something places the vehicle in `{map}`
+  updating and publishing the geo-reference even if those marginals grow. `LocalizationUpdate::enu_position_cov`
+  is that joint position covariance (once per second of data, one joint marginal per
+  solve shared with convergence and GNSS gate), only while the solve updates the
+  published geo-reference and for 3 s at most; the ROS 2 `geo_fix` composes the
+  marginals otherwise. Until something places the vehicle in `{map}`
   (a `{map}` anchor or pose, the first-pose pin, `odomFrameAnchor`, or GNSS through a
   fixed geo-reference), solving is deferred (up to one window). When `{map}` is observed only in
   part, `odomFrameAnchor` keeps pinning the rest of that odometry frame: with
@@ -392,8 +417,10 @@ Georeferencing and relocalization:
   only if observed). Without an attitude source, while its azimuth is pinned by the
   gauge anchor, neither GNSS nor gravity factors are added: once marginalized at the
   pinned azimuth (standing still longer than the window), they biased it for good.
-  The fix completing the baseline replaces the anchor with a prior at the azimuth
-  measured by the GNSS vs. {map} antenna displacement.
+  The fix completing the baseline (both ends from the same receiver; its sigma
+  includes the bias change in between) replaces the anchor with a rotation-only
+  prior at the azimuth measured by the GNSS vs. {map} antenna displacement; that
+  fix is fused as usual, and its solve runs at least 3 iSAM2 updates.
 - `get_geo_reference()`: the fixed one, or the datum (first fix) plus
   `T_enu_to_map` as of the last solve (`lastSolvedGeoref`) once its azimuth is
   unpinned, converged or not. It also serves the `enu` frame in

@@ -396,6 +396,13 @@ mola_add_test(
 )
 
 mola_add_test(
+  TARGET  test-accelerometer-propagation
+  SOURCES test-accelerometer-propagation.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
   TARGET  test-imu-propagation-gap
   SOURCES test-imu-propagation-gap.cpp
   LINK_LIBRARIES
@@ -412,6 +419,13 @@ mola_add_test(
 mola_add_test(
   TARGET  test-prediction-after-input-gap
   SOURCES test-prediction-after-input-gap.cpp
+  LINK_LIBRARIES
+    mola::mola_state_estimation_smoother
+)
+
+mola_add_test(
+  TARGET  test-gnss-after-imu-gap
+  SOURCES test-gnss-after-imu-gap.cpp
   LINK_LIBRARIES
     mola::mola_state_estimation_smoother
 )

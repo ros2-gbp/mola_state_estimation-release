@@ -506,7 +506,9 @@ taken from ``/tf`` (or from ``fixed_sensor_pose`` if ``use_fixed_sensor_pose: tr
        the nominal gate, over ``gnss_gate_reacquire_after`` fixes and
        ``gnss_gate_reacquire_min_path`` of motion, and their height passes the gate; a jump of
        the residual (e.g. a wrong RTK fix) starts over both that chain and the run of rejected
-       fixes. With
+       fixes. After a gap in the IMU readings, fixes wait until new poses or odometry make the
+       velocity known again, for up to ``gnss_max_hold_after_imu_gap`` seconds
+       (``MOLA_NAVSTATE_GNSS_MAX_HOLD``, 2 s by default, 0 disables it). With
        ``estimate_geo_reference``, the datum is only set after a few mutually consistent fixes.
        Requires a geo-reference:
        either estimated (``estimate_geo_reference: true``) or fixed (``fixed_geo_reference``,
@@ -563,7 +565,8 @@ taken from ``/tf`` (or from ``fixed_sensor_pose`` if ``use_fixed_sensor_pose: tr
    of its error (``gnss_bias_white_sigma_xy`` / ``_z`` replace the reported ones, which
    usually include the bias). With a single receiver and an estimated geo-reference a
    constant offset is not observable: the position sigma stays near :math:`\sigma_b`
-   (``convergence_max_position_sigma`` must be above it). With a second absolute reference,
+   (``convergence_max_position_sigma`` must be above it, or the geo-reference never converges;
+   ``initialize()`` warns about it). With a second absolute reference,
    e.g. RTK fixes from another receiver for a while, the bias is estimated and the low-cost
    receiver keeps the estimate close to that reference for a time of the order of
    :math:`\tau`. The innovation gate predicts those fixes with the bias, and does not lock
@@ -573,7 +576,8 @@ taken from ``/tf`` (or from ``fixed_sensor_pose`` if ``use_fixed_sensor_pose: tr
    estimate beyond ``gnss_bias_restart_sigmas`` (3 by default) restarts its chain.
    ``publish_gnss_bias: true`` publishes the estimates
    (``mola_diagnostics/<module>/gnss_bias_<label>_{e,n,u}_m``, ``..._sigma_m``). Model, factor
-   graph, observability and validation: :ref:`mola_sta_est_gnss_bias`.
+   graph, observability and validation: :ref:`mola_sta_est_gnss_bias`. A worked example with a
+   simulated low-cost receiver and LiDAR odometry: :ref:`tutorial-mapless-georef-mvsim`.
 
 3.3. Outputs
 ~~~~~~~~~~~~~~
@@ -727,7 +731,23 @@ The factor graph of a typical configuration (wheel odometry, IMUs and GNSS) is i
 (before or after it) and extrapolates its pose with its estimated body twist, with the constant
 velocity model of :ref:`section 1 <mola_sta_est_index>`, so its uncertainty grows with the time
 difference. A request farther than ``max_time_to_use_velocity_model`` from every keyframe returns
-no estimate.
+no estimate. The rotation follows the gyroscope readings received since then, if any
+(``imu_propagation``, on by default).
+
+**Gaps in the poses of an odometry source.** In the frame of an odometry source, the prediction starts
+at the last pose of that source. After a gap in its poses, e.g. a hole in the LiDAR data while the IMU
+goes on, the translation integrates the accelerometer as well (``accelerometer_propagation``, env.
+variable ``MOLA_NAVSTATE_ACC_PROPAGATION``, on by default), which bridges longer gaps than a constant
+velocity. It acts only later than ``accelerometer_propagation_min_time`` (0.75 s, env. variable
+``MOLA_NAVSTATE_ACC_PROPAGATION_MIN_TIME``) after the last pose, so nothing changes while the poses keep
+coming at more than some 1.3 Hz; a slower source gets it in every prediction. 0 makes it act always. It
+needs ``imu_preintegration`` with the accelerometer (not ``gyro_only``), which estimates the velocity, the
+vertical and the biases. The constant velocity is used without it, with a planar motion model
+(``enforce_planar_motion`` or the tricycle), and where readings are missing.
+Predictions reach ``imu_propagation_max_time`` (3 s) after the last pose; with the accelerometer, 6 s is
+adequate (``MOLA_NAVSTATE_IMU_PROPAGATION_MAX_TIME=6``): the error of a blind prediction stays under
+1 m, 90 % of the times, for some 4 to 6 s, against 2 s with a constant velocity, though only for 2 to
+2.6 s on stairs and in shafts.
 
 
 5.1. Kinematic factors
@@ -864,14 +884,13 @@ drawn from this Graphviz source (e.g. ``dot -Tsvg``), shown here as text only:
 - *One receiver, estimated geo-reference.* The fixes depend on the translation of
   :math:`{}^{enu}\mathbf{T}_{map}` and on the bias only through their sum, so a constant offset can
   move from one to the other without changing any residual: the constant part of the bias is not
-  observable, only regularized by the zero-mean prior (and by the prior that the first GNSS
-  azimuth baseline puts on :math:`{}^{enu}\mathbf{T}_{map}`). Consequences: the absolute error
+  observable, only regularized by the zero-mean prior. Consequences: the absolute error
   cannot drop below the receiver's own offset, and the solved position sigma in ``{enu}`` stays
   of the order of :math:`\sigma_{xy}` instead of shrinking like :math:`1/\sqrt{N}`, i.e. it is
   honest. It is not a hard floor: over times much longer than :math:`\tau`, the zero-mean process
   model itself averages the bias towards zero, and the sigma slowly shrinks with it, which is only
   as good as that model is for the receiver. ``convergence_max_position_sigma`` must then be above
-  :math:`\sigma_{xy}`.
+  :math:`\sigma_{xy}`, or the geo-reference never converges.
 - *The time-varying part* is shared between the bias and the odometry drift according to their
   noise models, as in a complementary filter: the odometry carries the short time scales and GNSS
   the long ones. The cost is that odometry drifting at :math:`d` m/s leaves the bias about
@@ -913,9 +932,10 @@ truth), compared with the same configuration without the bias state:
   observable and odometry drift leaks into the bias. It is not an accuracy improvement for a
   single low-cost receiver.
 
-A known limitation: if the first GNSS azimuth baseline happens far from the ``{map}`` origin (e.g.
-the odometry started far from where GNSS is first received, or after a ``reset()``) and only
-receivers with a bias state are fused, the azimuth error of that baseline times the distance goes
-into the bias. The first of the runs above is part of the public
+These runs were measured with an earlier version, in which the first GNSS azimuth baseline also
+put a lasting 1 m prior on the translation of :math:`{}^{enu}\mathbf{T}_{map}`: with a single
+low-cost receiver, the reported position sigmas are now larger.
+
+The first of the runs above is part of the public
 `Husky UAL dataset <https://w3.ual.es/~jlblanco/datasets/husky-ual-lidar-inertial-dataset/>`_
 (sequence 2026-11-16, with both receivers).

@@ -201,6 +201,19 @@ params:
   # streaming); max_time_to_use_velocity_model still bounds the other predictions.
   # 3 s: a 2 s outage leaves 2.1 s between scans at 10 Hz.
   imu_propagation_max_time: ${MOLA_NAVSTATE_IMU_PROPAGATION_MAX_TIME|3.0}
+  # With imu_propagation and imu_preintegration (not gyro_only), predict also the
+  # translation with the accelerometer after a gap in the poses of an odometry source,
+  # from the velocity of its last pose, instead of with a constant velocity. It bridges
+  # holes of 2 s and more in the LiDAR data, if the IMU goes on. With it,
+  # imu_propagation_max_time can be 6 s: the error of a blind prediction stays under
+  # 1 m, 90 % of the times, for some 4 to 6 s (2 s with a constant velocity), or 2 to
+  # 2.6 s on stairs and in shafts.
+  accelerometer_propagation: ${MOLA_NAVSTATE_ACC_PROPAGATION|true}
+  # It acts only later than this [s] after the last pose; before, predictions are those
+  # without it. 0.75 s: as long as a constant velocity is trusted alone
+  # (max_time_to_use_velocity_model), which only a gap in the poses exceeds. 0: always,
+  # for predictions closer to the next pose also between consecutive scans.
+  accelerometer_propagation_min_time: ${MOLA_NAVSTATE_ACC_PROPAGATION_MIN_TIME|0.75}
 
   # Covariance of a prediction in an odometry source's own frame (the motion
   # prior a LiDAR odometry front end receives): from that source's measured
@@ -432,6 +445,10 @@ params:
   gnss_gate_reacquire_max_sigma: ${MOLA_NAVSTATE_GNSS_GATE_REACQUIRE_MAX_SIGMA|0.2}  # [m], 0 = off
   gnss_max_plausible_speed: ${MOLA_NAVSTATE_GNSS_MAX_SPEED|50.0}  # [m/s]
   gnss_datum_min_consistent_fixes: ${MOLA_NAVSTATE_GNSS_DATUM_MIN_FIXES|3}
+
+  # After a gap in the IMU, fixes wait until new poses or odometry make the velocity
+  # known again, for this long at most [s]. 0 = fuse them at once.
+  gnss_max_hold_after_imu_gap: ${MOLA_NAVSTATE_GNSS_MAX_HOLD|2.0}
 
   # GNSS receiver bias states (see Parameters.h): a slowly varying position offset
   # per receiver (Gauss-Markov, stationary sigma and correlation time), for low-cost

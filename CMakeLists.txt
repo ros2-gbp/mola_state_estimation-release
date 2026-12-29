@@ -85,13 +85,17 @@ mola_add_library(
     mrpt::mrpt_poses
   #PRIVATE_LINK_LIBRARIES
   CMAKE_DEPENDENCIES
+    GTSAM
     mrpt_poses
 )
 
 # -----------------------
 # define tests:
-enable_testing()
-add_subdirectory(tests)
+option(BUILD_TESTING "Build unit tests" ON)
+if(BUILD_TESTING)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
 
 # -----------------------------------------------------------------------------
 #  ROS2
